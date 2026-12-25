@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""
+mbp-gpu-sync - Event-driven live dual-GPU mode manager for Apple MacBook Pros.
+
+Tested on MacBookPro11,5 (Iris Pro 5200 + AMD Radeon R9 M370X) with the
+apple-gmux-mbp115 DKMS module (53 ms PCIe Gen 3 wake, ~1.2 s OFF->ON, ~0.7 s ON->OFF).
+
+Zero idle CPU polling, zero pkexec spam on refresh.
+Reads /run/mbp-gpu/state.json and sysfs locally (<1 ms). Calls pkexec
+/usr/local/sbin/mbp-gpu-helper ONLY for real mode/power/DPM transitions.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+HELPER = Path("/usr/local/sbin/mbp-gpu-helper")
+HELPER_STATE = Path("/run/mbp-gpu/state.json")
+MODE_FILE = Path("/var/lib/mbp-gpu/mode")
+PCI_DEVICES_DIR = Path("/sys/bus/pci/devices")
+DRM_DIR = Path("/sys/class/drm")
+POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
+
+CONFIG_PATH = Path.home() / ".config" / "mbp-gpu-switcher" / "config.json"
+RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "mbp-gpu"
+STATUS_PATH = RUN_DIR / "status.json"
+SOCK_PATH = RUN_DIR / "ctl.sock"
+
+PP_BUS = "org.freedesktop.UPower.PowerProfiles"
+PP_PATH = "/org/freedesktop/UPower/PowerProfiles"
+PP_IFACE = "org.freedesktop.UPower.PowerProfiles"
+
+UP_BUS = "org.freedesktop.UPower"
+DISP_PATH = "/org/freedesktop/UPower/devices/DisplayDevice"
+DEV_IFACE = "org.freedesktop.UPower.Device"
+
+LOGIN_BUS = "org.freedesktop.login1"
+LOGIN_PATH = "/org/freedesktop/login1"
+LOGIN_IFACE = "org.freedesktop.login1.Manager"
+
+VALID_MODES = ("auto", "integrated", "discrete")
+
+DEFAULT_CONFIG = {
+    "auto_wake_on_ac_performance": False,
+    "dpm_high_on_ac": False,
+    "auto_off_idle_sec": 30,
+}
+
+
+def read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return default
+
+
+def find_dgpu_pci() -> Path:
+    preferred = PCI_DEVICES_DIR / "0000:01:00.0"
+    if preferred.exists():
+        cls = read_text(preferred / "class").lower()
+        vendor = read_text(preferred / "vendor").lower()
+        if cls.startswith(("0x0300", "0x0302")) and vendor not in ("", "0x8086"):
+            return preferred
+    if PCI_DEVICES_DIR.exists():
+        for dev in sorted(PCI_DEVICES_DIR.iterdir()):
+            cls = read_text(dev / "class").lower()
+            vendor = read_text(dev / "vendor").lower()
+            if cls.startswith(("0x0300", "0x0302")) and vendor not in ("", "0x8086"):
+                return dev
+    return preferred
+
+
+def find_dgpu_audio_pci(dgpu_pci: Path) -> Path | None:
+    if "." not in dgpu_pci.name:
+        return None
+    base = dgpu_pci.name.rsplit(".", 1)[0]
+    for fn in ("1", "2", "3"):
+        cand = PCI_DEVICES_DIR / f"{base}.{fn}"
+        if cand.exists() and read_text(cand / "class").lower().startswith("0x0403"):
+            return cand
+    return None
+
+
+def find_dgpu_drm_nodes(dgpu_pci: Path) -> tuple[str | None, tuple[str, ...]]:
+    drm_sub = dgpu_pci / "drm"
+    card_name: str | None = None
+    targets: list[str] = []
+    if drm_sub.exists():
+        for entry in sorted(drm_sub.iterdir()):
+            n = entry.name
+            if n.startswith("card") and "-" not in n:
+                card_name = n
+                targets.append(f"/dev/dri/{n}")
+            elif n.startswith("renderD"):
+                targets.append(f"/dev/dri/{n}")
+    return card_name, tuple(targets)
+
+
+def find_ac_online_path() -> Path | None:
+    if not POWER_SUPPLY_DIR.exists():
+        return None
+    for entry in sorted(POWER_SUPPLY_DIR.iterdir()):
+        if read_text(entry / "type").lower() == "mains":
+            online = entry / "online"
+            if online.exists():
+                return online
+    return None
+
+
+def detect_dgpu_label(dgpu_pci: Path) -> str:
+    vendor = read_text(dgpu_pci / "vendor").lower()
+    device = read_text(dgpu_pci / "device").lower()
+    if vendor == "0x1002" and device == "0x6821":
+        return "AMD R9 M370X"
+    if vendor == "0x1002":
+        return f"AMD dGPU ({device.removeprefix('0x')})"
+    if vendor == "0x10de":
+        return f"NVIDIA dGPU ({device.removeprefix('0x')})"
+    return f"dGPU ({dgpu_pci.name})"
+
+
+DGPU_PCI = find_dgpu_pci()
+DGPU_AUDIO_PCI = find_dgpu_audio_pci(DGPU_PCI)
+AC_PATH = find_ac_online_path()
+DRI_PRIME_VALUE = f"pci-{DGPU_PCI.name.replace(':', '_').replace('.', '_')}"
+DGPU_LABEL = detect_dgpu_label(DGPU_PCI)
+
+
+def load_json(path: Path, default: dict) -> dict:
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return dict(default)
+
+
+def write_json_atomic(path: Path, payload: dict, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_dgpu_telemetry(dgpu_on: bool) -> dict:
+    out = {
+        "gpu_busy_percent": None,
+        "temp_c": None,
+        "vram_used_mb": None,
+        "vram_total_mb": None,
+        "sclk_mhz": None,
+        "mclk_mhz": None,
+    }
+    if not dgpu_on:
+        return out
+    if read_text(DGPU_PCI / "power_state", "unknown") != "D0":
+        return out
+    if read_text(DGPU_PCI / "current_link_speed", "Unknown") in ("", "Unknown"):
+        return out
+
+    busy = read_text(DGPU_PCI / "gpu_busy_percent")
+    if busy.isdigit():
+        out["gpu_busy_percent"] = int(busy)
+
+    vram_used = read_text(DGPU_PCI / "mem_info_vram_used")
+    vram_total = read_text(DGPU_PCI / "mem_info_vram_total")
+    if vram_used.isdigit():
+        out["vram_used_mb"] = round(int(vram_used) / (1024 * 1024))
+    if vram_total.isdigit():
+        out["vram_total_mb"] = round(int(vram_total) / (1024 * 1024))
+
+    hwmon_dir = DGPU_PCI / "hwmon"
+    if hwmon_dir.exists():
+        for h in hwmon_dir.iterdir():
+            t = read_text(h / "temp1_input")
+            if t.isdigit():
+                out["temp_c"] = round(int(t) / 1000.0, 1)
+            f1 = read_text(h / "freq1_input")
+            f2 = read_text(h / "freq2_input")
+            if f1.isdigit():
+                out["sclk_mhz"] = round(int(f1) / 1_000_000)
+            if f2.isdigit():
+                out["mclk_mhz"] = round(int(f2) / 1_000_000)
+            break
+    return out
+
+
+def scan_external_displays() -> list[str]:
+    connected: list[str] = []
+    if not DRM_DIR.exists():
+        return connected
+    card_name, _ = find_dgpu_drm_nodes(DGPU_PCI)
+    if not card_name:
+        return connected
+    prefix = f"{card_name}-"
+    for status_file in sorted(DRM_DIR.glob(f"{prefix}*/status")):
+        name = status_file.parent.name
+        if "eDP" in name:
+            continue
+        if read_text(status_file) == "connected":
+            connected.append(name.removeprefix(prefix))
+    return connected
+
+
+def scan_user_busy_pids() -> list[dict]:
+    _, targets = find_dgpu_drm_nodes(DGPU_PCI)
+    if not targets:
+        return []
+    busy: list[dict] = []
+    seen: set[int] = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            for fd in (entry / "fd").iterdir():
+                try:
+                    t = os.readlink(fd)
+                except OSError:
+                    continue
+                if t in targets:
+                    if pid not in seen:
+                        seen.add(pid)
+                        busy.append({"pid": pid, "comm": read_text(entry / "comm", "app"), "device": t})
+                    break
+        except (PermissionError, FileNotFoundError, OSError):
+            continue
+    busy.sort(key=lambda x: x["pid"])
+    return busy
+
+
+class GpuSyncDaemon:
+    def __init__(self) -> None:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        self.cfg = dict(DEFAULT_CONFIG)
+        self.cfg.update(load_json(CONFIG_PATH, DEFAULT_CONFIG))
+
+        self.managed_jobs: dict[int, float] = {}
+        self.pending_off_deadline: float | None = None
+        self.pending_off_timer: int = 0
+        self.countdown_timer: int = 0
+        self.helper_lock = threading.Lock()
+        self.last_status: dict = {}
+        self._cached_dri_prime: str | None = None
+        self._suppress_cfg_event = False
+
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.pp = Gio.DBusProxy.new_sync(
+            self.bus, Gio.DBusProxyFlags.NONE, None, PP_BUS, PP_PATH, PP_IFACE, None
+        )
+        self.disp = Gio.DBusProxy.new_sync(
+            self.bus, Gio.DBusProxyFlags.NONE, None, UP_BUS, DISP_PATH, DEV_IFACE, None
+        )
+
+        self.helper_monitor = None
+        self.cfg_monitor = None
+        self.sock_server: socket.socket | None = None
+        self.loop = GLib.MainLoop()
+
+    def helper_installed(self) -> bool:
+        return HELPER.exists() and os.access(HELPER, os.X_OK)
+
+    def get_active_profile(self) -> str:
+        try:
+            v = self.pp.get_cached_property("ActiveProfile")
+            if v is not None:
+                return v.get_string()
+        except Exception:
+            pass
+        return "balanced"
+
+    def get_ac_online(self) -> bool:
+        return AC_PATH is not None and read_text(AC_PATH, "0") == "1"
+
+    def get_session_dri_prime(self) -> str:
+        if self._cached_dri_prime is not None:
+            return self._cached_dri_prime
+        try:
+            out = subprocess.check_output(
+                ["systemctl", "--user", "show-environment"],
+                text=True, stderr=subprocess.DEVNULL, timeout=2,
+            )
+            for line in out.splitlines():
+                if line.startswith("DRI_PRIME="):
+                    self._cached_dri_prime = line.split("=", 1)[1]
+                    return self._cached_dri_prime
+        except Exception:
+            pass
+        self._cached_dri_prime = ""
+        return ""
+
+    def set_session_dri_prime(self, enable: bool) -> None:
+        cur = self.get_session_dri_prime()
+        target = DRI_PRIME_VALUE if enable else ""
+        if cur == target:
+            return
+        try:
+            if enable:
+                subprocess.run(
+                    ["systemctl", "--user", "set-environment", f"DRI_PRIME={DRI_PRIME_VALUE}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False,
+                )
+            else:
+                subprocess.run(
+                    ["systemctl", "--user", "unset-environment", "DRI_PRIME"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False,
+                )
+            self._cached_dri_prime = target
+        except Exception:
+            pass
+
+    def call_helper(self, args: list[str], timeout_s: int = 15) -> tuple[bool, dict]:
+        if not self.helper_installed():
+            return (False, {"error": "helper_not_installed"})
+        cmd = ["pkexec", str(HELPER), *args] if os.geteuid() != 0 else [str(HELPER), *args]
+        with self.helper_lock:
+            try:
+                res = subprocess.run(
+                    cmd, text=True, capture_output=True, timeout=timeout_s, check=False
+                )
+                txt = (res.stdout or "").strip()
+                data = {}
+                if txt:
+                    try:
+                        data = json.loads(txt.splitlines()[-1])
+                    except json.JSONDecodeError:
+                        data = {"raw": txt}
+                if res.returncode != 0:
+                    err = data.get("last_error") or data.get("error") or (res.stderr or "").strip() or f"exit_{res.returncode}"
+                    data.setdefault("error", err)
+                    return (False, data)
+                return (True, data)
+            except subprocess.TimeoutExpired:
+                return (False, {"error": "timeout"})
+            except Exception as exc:
+                return (False, {"error": str(exc)})
+
+    def reload_config(self) -> None:
+        self.cfg = dict(DEFAULT_CONFIG)
+        self.cfg.update(load_json(CONFIG_PATH, DEFAULT_CONFIG))
+
+    def save_config(self) -> None:
+        self._suppress_cfg_event = True
+        try:
+            write_json_atomic(CONFIG_PATH, self.cfg, 0o644)
+        finally:
+            GLib.timeout_add(300, lambda: (setattr(self, "_suppress_cfg_event", False), False)[1])
+
+    def _is_dgpu_truly_on(self, helper_state: dict | None = None) -> bool:
+        """True ONLY when vgaswitcheroo != off AND PCIe link is live in D0."""
+        base = helper_state if helper_state is not None else (
+            load_json(HELPER_STATE, {}) if HELPER_STATE.exists() else {}
+        )
+        if base.get("dgpu_power") == "off":
+            return False
+        pci_state = read_text(DGPU_PCI / "power_state", "unknown")
+        link_speed = read_text(DGPU_PCI / "current_link_speed", "Unknown")
+        return pci_state == "D0" and link_speed not in ("", "Unknown")
+
+    def _read_local_state(self) -> dict:
+        pci_state = read_text(DGPU_PCI / "power_state", "unknown")
+        aud_state = read_text(DGPU_AUDIO_PCI / "power_state", "unknown") if DGPU_AUDIO_PCI else "absent"
+        link_speed = read_text(DGPU_PCI / "current_link_speed", "Unknown")
+        persisted_mode = read_text(MODE_FILE, "").lower()
+        base = load_json(HELPER_STATE, {}) if HELPER_STATE.exists() else {}
+
+        mode = persisted_mode if persisted_mode in VALID_MODES else base.get("mode", "auto")
+        if mode not in VALID_MODES:
+            mode = "auto"
+        dgpu_on = self._is_dgpu_truly_on(base)
+
+        dpm_state = "off"
+        dpm_level = "off"
+        if dgpu_on:
+            dpm_state = read_text(DGPU_PCI / "power_dpm_state", "unknown") or "unknown"
+            dpm_level = read_text(DGPU_PCI / "power_dpm_force_performance_level", "unknown") or "unknown"
+
+        return {
+            "mode": mode,
+            "dpm_policy": base.get("dpm_policy", "high_on_ac" if self.cfg.get("dpm_high_on_ac") else "auto"),
+            "vgaswitcheroo_available": base.get("vgaswitcheroo_available", True),
+            "dgpu_label": DGPU_LABEL,
+            "dgpu_bdf": DGPU_PCI.name,
+            "dgpu_power": "on" if dgpu_on else "off",
+            "dis_audio_power": base.get("dis_audio_power", "dynoff" if aud_state == "D3cold" else aud_state.lower()),
+            "igd_power": "pwr",
+            "pci_state": pci_state,
+            "link_speed": link_speed,
+            "dis_audio_pci_state": aud_state,
+            "dpm_state": dpm_state,
+            "dpm_level": dpm_level,
+            "last_action": base.get("last_action", "local_read"),
+            "last_error": base.get("last_error", ""),
+            "updated_at": base.get("updated_at", round(time.time(), 3)),
+        }
+
+    def _prune_dead_jobs(self) -> None:
+        dead = []
+        for pid in self.managed_jobs:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                dead.append(pid)
+        for pid in dead:
+            self.managed_jobs.pop(pid, None)
+
+    def build_and_write_status(self, helper_data: dict | None = None, extra_error: str = "") -> dict:
+        self._prune_dead_jobs()
+        installed = self.helper_installed()
+        base = self._read_local_state()
+        if isinstance(helper_data, dict) and helper_data.get("last_action"):
+            base["last_action"] = helper_data["last_action"]
+
+        dgpu_on = (base["dgpu_power"] == "on")
+        ext = scan_external_displays() if dgpu_on else []
+        busy = scan_user_busy_pids() if dgpu_on else []
+        telemetry = read_dgpu_telemetry(dgpu_on)
+
+        pending_in: int | None = None
+        if self.pending_off_deadline is not None:
+            pending_in = max(0, int(round(self.pending_off_deadline - time.monotonic())))
+
+        # Keep DRI_PRIME strictly synced with reality BEFORE snapshotting status JSON
+        self.set_session_dri_prime(base["mode"] == "discrete" and dgpu_on)
+
+        status = dict(base)
+        status.update({
+            "dgpu_power": "on" if dgpu_on else "off",
+            "helper_installed": installed,
+            "active_profile": self.get_active_profile(),
+            "ac_online": self.get_ac_online(),
+            "external_displays": ext,
+            "busy_pids": busy,
+            "managed_jobs": len(self.managed_jobs),
+            "auto_wake_on_ac_performance": bool(self.cfg.get("auto_wake_on_ac_performance", False)),
+            "dpm_high_on_ac": bool(self.cfg.get("dpm_high_on_ac", False)),
+            "auto_off_idle_sec": int(self.cfg.get("auto_off_idle_sec", 30)),
+            "pending_off_in_sec": pending_in,
+            "env_dri_prime": self.get_session_dri_prime(),
+            "telemetry": telemetry,
+            "status_updated_at": round(time.time(), 3),
+        })
+        if extra_error:
+            status["last_error"] = extra_error
+
+        prev = self.last_status
+        if prev:
+            c1 = {k: v for k, v in prev.items() if k not in ("status_updated_at", "updated_at")}
+            c2 = {k: v for k, v in status.items() if k not in ("status_updated_at", "updated_at")}
+            if c1 == c2:
+                return status
+
+        self.last_status = status
+        write_json_atomic(STATUS_PATH, status, 0o644)
+        return status
+
+    def _cancel_pending_off(self) -> None:
+        self.pending_off_deadline = None
+        if self.pending_off_timer:
+            GLib.Source.remove(self.pending_off_timer)
+            self.pending_off_timer = 0
+        if self.countdown_timer:
+            GLib.Source.remove(self.countdown_timer)
+            self.countdown_timer = 0
+
+    def _schedule_auto_off(self, delay_sec: int | None = None) -> None:
+        delay = int(self.cfg.get("auto_off_idle_sec", 30)) if delay_sec is None else max(3, int(delay_sec))
+        self._cancel_pending_off()
+        self.pending_off_deadline = time.monotonic() + delay
+        self.pending_off_timer = GLib.timeout_add_seconds(delay, self._on_auto_off_timer)
+        self.countdown_timer = GLib.timeout_add_seconds(5, self._on_countdown_tick)
+        self.build_and_write_status()
+
+    def _on_countdown_tick(self) -> bool:
+        if self.pending_off_deadline is None:
+            self.countdown_timer = 0
+            return GLib.SOURCE_REMOVE
+        self.build_and_write_status()
+        return GLib.SOURCE_CONTINUE
+
+    def _should_auto_keep_on(self) -> bool:
+        self._prune_dead_jobs()
+        if self.managed_jobs:
+            return True
+        if scan_external_displays():
+            return True
+        if self._is_dgpu_truly_on() and scan_user_busy_pids():
+            return True
+        prof = self.get_active_profile()
+        ac = self.get_ac_online()
+        if prof == "power-saver":
+            return False
+        if bool(self.cfg.get("auto_wake_on_ac_performance", False)) and ac and prof == "performance":
+            return True
+        return False
+
+    def _on_auto_off_timer(self) -> bool:
+        self.pending_off_timer = 0
+        self.pending_off_deadline = None
+        if self.countdown_timer:
+            GLib.Source.remove(self.countdown_timer)
+            self.countdown_timer = 0
+
+        if not self.helper_installed():
+            self.build_and_write_status()
+            return GLib.SOURCE_REMOVE
+
+        if self._read_local_state().get("mode") != "auto":
+            self.build_and_write_status()
+            return GLib.SOURCE_REMOVE
+
+        if self._should_auto_keep_on():
+            if self.managed_jobs or (self._is_dgpu_truly_on() and scan_user_busy_pids()):
+                self._schedule_auto_off(delay_sec=15)
+            else:
+                self.build_and_write_status()
+            return GLib.SOURCE_REMOVE
+
+        ok, data = self.call_helper(["dgpu-off"], timeout_s=10)
+        self.build_and_write_status(data, "" if ok else data.get("error", ""))
+        return GLib.SOURCE_REMOVE
+
+    def reconcile_auto(self, reason: str = "") -> None:
+        st = self.build_and_write_status()
+        mode = st.get("mode", "auto")
+        dgpu_on = (st.get("dgpu_power") == "on")
+
+        if not self.helper_installed():
+            return
+
+        if mode != "auto":
+            self._cancel_pending_off()
+            if mode == "discrete" and dgpu_on and reason in ("ac", "profile"):
+                ok, data = self.call_helper(["apply-dpm"], timeout_s=10)
+                if ok:
+                    self.build_and_write_status(data)
+            return
+
+        want_on = self._should_auto_keep_on()
+        if want_on and not dgpu_on:
+            self._cancel_pending_off()
+            ok, data = self.call_helper(["dgpu-on"], timeout_s=15)
+            self.build_and_write_status(data, "" if ok else data.get("error", ""))
+        elif not want_on and dgpu_on and self.pending_off_deadline is None:
+            delay = 2 if (reason == "profile" and self.get_active_profile() == "power-saver") else None
+            self._schedule_auto_off(delay_sec=delay)
+        elif want_on and dgpu_on:
+            self._cancel_pending_off()
+            if reason in ("ac", "profile"):
+                ok, data = self.call_helper(["apply-dpm"], timeout_s=10)
+                if ok:
+                    self.build_and_write_status(data)
+
+    def handle_command(self, req: dict) -> dict:
+        cmd = str(req.get("cmd", "")).strip()
+
+        # ZERO pkexec! Instant local read.
+        if cmd == "refresh":
+            return self.build_and_write_status()
+
+        if cmd == "set-mode":
+            mode = str(req.get("mode", "")).strip().lower()
+            force = bool(req.get("force", False))
+            if mode not in VALID_MODES:
+                return {"error": "invalid_mode"}
+            if not self.helper_installed():
+                return self.build_and_write_status(extra_error="helper_not_installed")
+            self._cancel_pending_off()
+
+            args = ["set-mode", mode] + (["--force"] if force else [])
+            if mode == "auto" and self._should_auto_keep_on():
+                args.append("--keep-on")
+            ok, data = self.call_helper(args, timeout_s=15)
+            return self.build_and_write_status(data, "" if ok else data.get("error", ""))
+
+        if cmd == "dgpu-off":
+            force = bool(req.get("force", False))
+            if not self.helper_installed():
+                return self.build_and_write_status(extra_error="helper_not_installed")
+            self._cancel_pending_off()
+            args = ["dgpu-off"] + (["--force"] if force else [])
+            ok, data = self.call_helper(args, timeout_s=10)
+            return self.build_and_write_status(data, "" if ok else data.get("error", ""))
+
+        if cmd == "check-displays":
+            if not self.helper_installed():
+                return self.build_and_write_status(extra_error="helper_not_installed")
+            self._cancel_pending_off()
+            ok, data = self.call_helper(["check-displays"], timeout_s=15)
+            return self.build_and_write_status(data, "" if ok else data.get("error", ""))
+
+        if cmd == "set-option":
+            key = str(req.get("key", "")).strip()
+            val = req.get("value")
+            if key == "auto_wake_on_ac_performance":
+                self.cfg[key] = bool(val)
+                self.save_config()
+                self.reconcile_auto("option")
+                return self.last_status
+            if key == "dpm_high_on_ac":
+                self.cfg[key] = bool(val)
+                self.save_config()
+                if self.helper_installed():
+                    policy = "high_on_ac" if bool(val) else "auto"
+                    ok, data = self.call_helper(["set-dpm-policy", policy], timeout_s=10)
+                    return self.build_and_write_status(data, "" if ok else data.get("error", ""))
+                return self.build_and_write_status()
+            if key == "auto_off_idle_sec":
+                self.cfg[key] = max(5, min(600, int(val)))
+                self.save_config()
+                return self.build_and_write_status()
+            return {"error": "unknown_option"}
+
+        if cmd == "job-start":
+            pid = int(req.get("pid", 0))
+            if pid > 0:
+                self.managed_jobs[pid] = time.monotonic()
+            self._cancel_pending_off()
+            if not self.helper_installed():
+                return self.build_and_write_status(extra_error="helper_not_installed")
+            if not self._is_dgpu_truly_on():
+                ok, data = self.call_helper(["dgpu-on"], timeout_s=15)
+                return self.build_and_write_status(data, "" if ok else data.get("error", ""))
+            return self.build_and_write_status()
+
+        if cmd == "job-end":
+            pid = int(req.get("pid", 0))
+            self.managed_jobs.pop(pid, None)
+            self.reconcile_auto("job_end")
+            return self.last_status
+
+        return {"error": f"unknown_cmd:{cmd}"}
+
+    def _on_socket_accept(self, _source, _cond) -> bool:
+        try:
+            conn, _ = self.sock_server.accept()
+        except OSError:
+            return GLib.SOURCE_CONTINUE
+        threading.Thread(target=self._serve_client, args=(conn,), daemon=True).start()
+        return GLib.SOURCE_CONTINUE
+
+    def _serve_client(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(20)
+            try:
+                raw = b""
+                while b"\n" not in raw and len(raw) < 65536:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                req = json.loads(raw.decode("utf-8").strip() or "{}")
+            except Exception as exc:
+                conn.sendall((json.dumps({"error": f"bad_request:{exc}"}) + "\n").encode("utf-8"))
+                return
+
+            done = threading.Event()
+            holder: dict = {}
+
+            def _run_on_main():
+                try:
+                    holder["resp"] = self.handle_command(req)
+                except Exception as exc:
+                    holder["resp"] = {"error": str(exc)}
+                finally:
+                    done.set()
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(_run_on_main)
+            done.wait(timeout=20)
+            resp = holder.get("resp", {"error": "internal_timeout"})
+            try:
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+
+    def _on_pp_props(self, _proxy, changed, _invalidated) -> None:
+        if "ActiveProfile" in changed.unpack():
+            self.reconcile_auto("profile")
+
+    def _on_disp_props(self, _proxy, changed, _invalidated) -> None:
+        if "State" in changed.unpack():
+            self.reconcile_auto("ac")
+
+    def _on_sleep_signal(self, _conn, _sender, _path, _iface, signal_name, params) -> None:
+        if signal_name == "PrepareForSleep":
+            sleeping = bool(params.get_child_value(0).get_boolean())
+            if not sleeping:
+                GLib.timeout_add_seconds(2, lambda: (self.build_and_write_status(), False)[1])
+
+    def _on_helper_state_changed(self, _mon, _file, _other, event) -> None:
+        if event in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.CREATED, Gio.FileMonitorEvent.MOVED_IN):
+            self.build_and_write_status()
+
+    def _on_cfg_changed(self, _mon, _file, _other, event) -> None:
+        if self._suppress_cfg_event:
+            return
+        if event in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.CREATED, Gio.FileMonitorEvent.MOVED_IN):
+            self.reload_config()
+            self.build_and_write_status()
+
+    def run(self) -> None:
+        if SOCK_PATH.exists():
+            try:
+                SOCK_PATH.unlink()
+            except OSError:
+                pass
+        self.sock_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock_server.bind(str(SOCK_PATH))
+        os.chmod(SOCK_PATH, 0o600)
+        self.sock_server.listen(16)
+        self.sock_server.setblocking(False)
+        GLib.io_add_watch(self.sock_server.fileno(), GLib.IO_IN, self._on_socket_accept)
+
+        self.pp.connect("g-properties-changed", self._on_pp_props)
+        self.disp.connect("g-properties-changed", self._on_disp_props)
+        self.bus.signal_subscribe(
+            LOGIN_BUS, LOGIN_IFACE, "PrepareForSleep", LOGIN_PATH, None,
+            Gio.DBusSignalFlags.NONE, self._on_sleep_signal,
+        )
+
+        if HELPER_STATE.parent.exists():
+            self.helper_monitor = Gio.File.new_for_path(str(HELPER_STATE)).monitor_file(
+                Gio.FileMonitorFlags.NONE, None
+            )
+            self.helper_monitor.connect("changed", self._on_helper_state_changed)
+
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        self.cfg_monitor = Gio.File.new_for_path(str(CONFIG_PATH)).monitor_file(
+            Gio.FileMonitorFlags.NONE, None
+        )
+        self.cfg_monitor.connect("changed", self._on_cfg_changed)
+
+        self.build_and_write_status()
+
+        def _stop(_sig, _frame):
+            self.loop.quit()
+
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+
+        try:
+            self.loop.run()
+        finally:
+            if self.sock_server:
+                self.sock_server.close()
+            try:
+                SOCK_PATH.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def main() -> int:
+    daemon = GpuSyncDaemon()
+    if "--status" in sys.argv:
+        print(json.dumps(daemon.build_and_write_status(), indent=2))
+        return 0
+    daemon.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

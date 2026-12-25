@@ -1,0 +1,77 @@
+name: CI Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Shell syntax & ShellCheck
+        run: |
+          bash -n tools/*.sh gpu-switcher/*.sh gpu-switcher/bin/dgpu gpu-switcher/helper/mbp-gpu-sleep-hook.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning tools/*.sh gpu-switcher/*.sh gpu-switcher/bin/dgpu gpu-switcher/helper/mbp-gpu-sleep-hook.sh
+          fi
+
+      - name: Python syntax check
+        run: |
+          python3 -m py_compile \
+            gpu-switcher/helper/mbp-gpu-helper \
+            gpu-switcher/bin/mbp-gpu-sync \
+            gpu-switcher/bin/gpu-run
+
+      - name: Validate JSON, XML policy, and SVG icon
+        run: |
+          python3 - <<'PY'
+          import json, xml.etree.ElementTree as ET
+          for p in [
+              "gpu-switcher/config.example.json",
+              "gpu-switcher/gnome-extension/gpu-switcher@mbp115-live-gpu/metadata.json",
+          ]:
+              with open(p, encoding="utf-8") as f:
+                  json.load(f)
+          for p in [
+              "gpu-switcher/helper/org.mbp.gpu-switcher.policy",
+              "gpu-switcher/gnome-extension/gpu-switcher@mbp115-live-gpu/icons/gpu-switcher-symbolic.svg",
+          ]:
+              ET.parse(p)
+          print("JSON/XML/SVG valid.")
+          PY
+
+      - name: Validate patch formatting & PII audit
+        run: |
+          test -s patches/0001-apple-gmux-wait-dgpu-pci-ready.patch
+          test -s patches/0002-apple-gmux-force-igd.patch
+          grep -q '^diff ' patches/0001-apple-gmux-wait-dgpu-pci-ready.patch
+          grep -q '^diff ' patches/0002-apple-gmux-force-igd.patch
+          bash tools/audit-pii.sh
+
+  dkms-syntax-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kernel headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends build-essential "linux-headers-$(uname -r)" || true
+
+      - name: Best-effort compile check (mbp115-ddi4)
+        run: |
+          KDIR="/lib/modules/$(uname -r)/build"
+          if [ -d "$KDIR" ]; then
+            make -C dkms/mbp115-ddi4 KDIR="$KDIR"
+            make -C dkms/mbp115-ddi4 KDIR="$KDIR" clean
+          else
+            echo "Kernel headers unavailable for $(uname -r); skipping compile check."
+          fi

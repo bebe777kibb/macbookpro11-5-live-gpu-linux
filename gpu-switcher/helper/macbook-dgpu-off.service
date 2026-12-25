@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply persisted dual-GPU mode at boot via vgaswitcheroo
+After=sys-kernel-debug.mount systemd-udev-trigger.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mbp-gpu-helper boot-apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=graphical.target

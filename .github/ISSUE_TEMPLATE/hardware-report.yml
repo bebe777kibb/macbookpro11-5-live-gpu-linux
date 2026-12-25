@@ -1,0 +1,64 @@
+name: Hardware Report (Other MacBook Pro / Distro)
+description: Submit an anonymized probe-gmux-power.sh --report result to help map dual-GPU timing across models.
+title: "[Hardware] MacBookProX,Y — brief result"
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping document dual-GPU wake timing on Intel MacBook Pros!
+        **Privacy check:** Make sure your report does NOT include serial numbers, UUIDs, hostnames, usernames, emails, MAC addresses, or private IPs.
+        The probe script (`sudo bash tools/probe-gmux-power.sh --report --power-off-after`) is safe and touches zero kernel drivers.
+
+  - type: input
+    id: dmi_product
+    attributes:
+      label: MacBook Pro Model (DMI product_name)
+      placeholder: e.g. MacBookPro11,5 / MacBookPro11,3 / MacBookPro13,3 / MacBookPro14,3
+    validations:
+      required: true
+
+  - type: input
+    id: distro_kernel
+    attributes:
+      label: Distro & Kernel
+      placeholder: e.g. Fedora 42 / Ubuntu 25.04 / Arch Linux, 6.18.x or 7.4.x
+    validations:
+      required: true
+
+  - type: dropdown
+    id: probe_result
+    attributes:
+      label: Probe Result
+      options:
+        - SUCCESS (dGPU woke cleanly with gmux 0x50)
+        - SUCCESS only with --retrain
+        - ALREADY_ON (could not measure cold wake)
+        - NO_RESPONSE (did not wake from 0xffffffff)
+        - Error / debugfs unavailable
+    validations:
+      required: true
+
+  - type: textarea
+    id: report_output
+    attributes:
+      label: Anonymized `probe-gmux-power.sh --report` output
+      placeholder: Paste the Markdown block printed by `sudo bash tools/probe-gmux-power.sh --report --power-off-after`
+    validations:
+      required: true
+
+  - type: textarea
+    id: live_test
+    attributes:
+      label: Optional — Did you test live vgaswitcheroo OFF -> ON?
+      placeholder: Share dmesg excerpts (atombios / gmux-wait / amdgpu / nouveau) and whether reboot/suspend stayed clean.
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Confirmation
+      options:
+        - label: I removed any personal info (username, hostname, email, serial number, UUID, IPs).
+          required: true
+        - label: I did NOT run `snd_hda_intel` unbind while the dGPU was in `D3cold`.
+          required: true

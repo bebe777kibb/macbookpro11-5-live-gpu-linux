@@ -1,0 +1,10 @@
+{
+  "uuid": "gpu-switcher@mbp115-live-gpu",
+  "name": "GPU Switcher (MacBook Pro)",
+  "description": "Zero-reboot Quick Settings dual-GPU switcher (Auto / Intel / dGPU PRIME) with live status, DPM policy, and busy/external-display safety guards. Tested on MacBookPro11,5 (Iris Pro 5200 + AMD R9 M370X).",
+  "version": 1,
+  "shell-version": [
+    "50",
+    "51"
+  ]
+}

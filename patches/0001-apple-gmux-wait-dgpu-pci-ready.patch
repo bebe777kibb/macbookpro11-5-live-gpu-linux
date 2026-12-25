@@ -1,0 +1,341 @@
+From: bebe777kibb <266556942+bebe777kibb@users.noreply.github.com>
+Subject: [PATCH 1/2] platform/x86: apple-gmux: wait for dGPU PCI ready and preserve PCI state across S3
+
+On MacBookPro11,5 (Iris Pro 5200 + AMD Radeon R9 M370X):
+1. gmux_set_discrete_state() writes 0x01 -> 0x03 to GMUX_PORT_DISCRETE_POWER
+   (0x50) and returns right after the ACPI GPE (~6 ms), before the dGPU power
+   rail and PCIe Gen 3 link come up (~39-55 ms), causing amdgpu D3cold->D0
+   failure, 20s atombios hangs, and ring gfx test failed (-110).
+2. Re-writing 0x01 to port 0x50 while the dGPU is already alive (0x03) drops
+   power back to 0xffffffff.
+3. During S3 suspend while the dGPU is powered off (0xffffffff),
+   pci_pm_suspend_noirq() can overwrite the companion HDMI audio function
+   (01:00.1) saved_config_space with 0xffffffff garbage (BAR0=0xffffc004,
+   DevCtl MaxPayload=16384, LnkCtl ExtSynch+, CLS=0xff). Restoring that
+   garbage after S3 triggers snd_hda_intel CORB reset timeouts (CORBRP=65535),
+   PCIe FatalErr/UnsupReq on the shared Venus XT die, and post-S3 amdgpu ring
+   gfx timeouts.
+
+Add a DMI-guarded helper (currently enabled only for MacBookPro11,5):
+- Skip the 0x01 cycle on ON if port 0x50 is already 0x03 and the dGPU answers.
+- Cache pristine pci_saved_state for both dGPU and companion audio before the
+  first power-off.
+- Poll dGPU and audio until their PCI vendor IDs respond, sleep briefly to
+  settle, and reload/restore clean PCI config state after S3 or if corrupted.
+
+Tested on: MacBookPro11,5, Linux 7.4.0-3-cachyos (clang LLVM=1).
+Signed-off-by: bebe777kibb <266556942+bebe777kibb@users.noreply.github.com>
+---
+diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux.c
+--- a/drivers/platform/x86/apple-gmux.c
++++ b/drivers/platform/x86/apple-gmux.c
+@@ -20,6 +20,7 @@
+ #include <linux/slab.h>
+ #include <linux/delay.h>
+ #include <linux/pci.h>
++#include <linux/dmi.h>
+ #include <linux/vga_switcheroo.h>
+ #include <linux/debugfs.h>
+ #include <acpi/video.h>
+@@ -74,6 +75,11 @@
+ 	enum vga_switcheroo_client_id switch_state_external;
+ 	enum vga_switcheroo_state power_state;
+ 	struct completion powerchange_done;
++
++	/* dGPU PCI state cache across S3 suspend/resume */
++	struct pci_saved_state *dgpu_saved_state;
++	struct pci_saved_state *aud_saved_state;
++	bool s3_resumed;
+ 
+ 	/* debugfs data */
+ 	u8 selected_port;
+@@ -507,16 +513,261 @@
+  * core voltage, VRAM and PCIe.
+  */
+ 
++struct gmux_dgpu_wait_quirk {
++	u16 vendor;
++	u8 bus;
++	u8 slot;
++	u8 fn;
++	s8 aud_fn; /* -1 if no discrete HDMI audio sibling function */
++	unsigned int timeout_ms;
++	unsigned int settle_ms;
++};
++
++static const struct gmux_dgpu_wait_quirk gmux_wait_mbp115 = {
++	.vendor = PCI_VENDOR_ID_ATI,
++	.bus = 1,
++	.slot = 0,
++	.fn = 0,
++	.aud_fn = 1,
++	.timeout_ms = 1000,
++	.settle_ms = 30,
++};
++
++/*
++ * Only verified models belong in this table. To test another dual-GPU
++ * MacBook Pro, measure power-on timing with tools/probe-gmux-power.sh --report
++ * first, then submit a minimal PR adding its DMI_PRODUCT_NAME entry here.
++ */
++static const struct dmi_system_id gmux_dgpu_wait_quirks[] = {
++	{
++		.ident = "Apple MacBookPro11,5",
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++			DMI_MATCH(DMI_PRODUCT_NAME, "MacBookPro11,5"),
++		},
++		.driver_data = (void *)&gmux_wait_mbp115,
++	},
++	{ }
++};
++
++static const struct gmux_dgpu_wait_quirk *gmux_get_dgpu_wait_quirk(void)
++{
++	const struct dmi_system_id *match = dmi_first_match(gmux_dgpu_wait_quirks);
++
++	return match ? match->driver_data : NULL;
++}
++
++static bool gmux_pci_vendor_matches(u32 id, u16 expected_vendor)
++{
++	u16 vendor = id & 0xffff;
++
++	if (id == ~0U || vendor == 0 || vendor == 0xffff)
++		return false;
++	return expected_vendor == 0 || vendor == expected_vendor;
++}
++
++static bool gmux_saved_state_valid(struct pci_dev *pdev, u16 expected_vendor)
++{
++	u32 vid_did = pdev->saved_config_space[0];
++	u32 cls_dw = pdev->saved_config_space[3];
++	u32 bar0 = pdev->saved_config_space[4];
++
++	if (!pdev->state_saved)
++		return false;
++	if (!gmux_pci_vendor_matches(vid_did, expected_vendor))
++		return false;
++	if ((cls_dw & 0xff) == 0xff)
++		return false;
++	if (bar0 == 0 || bar0 == ~0U || (bar0 & 0xffff0000U) == 0xffff0000U)
++		return false;
++	return true;
++}
++
++static void gmux_capture_one_pci_state(struct pci_dev *pdev, u16 expected_vendor,
++				       struct pci_saved_state **slot,
++				       const char *label)
++{
++	if (!pdev || *slot)
++		return;
++
++	if (!gmux_saved_state_valid(pdev, expected_vendor)) {
++		u32 vid = ~0U, bar0 = ~0U;
++		u8 cls = 0xff;
++
++		pci_read_config_dword(pdev, PCI_VENDOR_ID, &vid);
++		pci_read_config_byte(pdev, PCI_CACHE_LINE_SIZE, &cls);
++		pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &bar0);
++		if (!gmux_pci_vendor_matches(vid, expected_vendor) ||
++		    cls == 0xff || bar0 == 0 || bar0 == ~0U ||
++		    (bar0 & 0xffff0000U) == 0xffff0000U)
++			return;
++		if (pci_save_state(pdev))
++			return;
++		if (!gmux_saved_state_valid(pdev, expected_vendor))
++			return;
++	}
++
++	*slot = pci_store_saved_state(pdev);
++	if (*slot)
++		pr_info("gmux-wait: cached pristine PCI state for %s (%s)\n",
++			label, pci_name(pdev));
++}
++
++static void gmux_capture_dgpu_pci_states(struct apple_gmux_data *gmux_data,
++					 const struct gmux_dgpu_wait_quirk *q)
++{
++	struct pci_dev *dgpu;
++	struct pci_dev *aud = NULL;
++
++	if (gmux_data->dgpu_saved_state &&
++	    (q->aud_fn < 0 || gmux_data->aud_saved_state))
++		return;
++	if (gmux_read8(gmux_data, GMUX_PORT_DISCRETE_POWER) != 0x03)
++		return;
++
++	dgpu = pci_get_domain_bus_and_slot(0, q->bus, PCI_DEVFN(q->slot, q->fn));
++	if (!dgpu)
++		return;
++	gmux_capture_one_pci_state(dgpu, q->vendor, &gmux_data->dgpu_saved_state, "dGPU");
++
++	if (q->aud_fn >= 0) {
++		aud = pci_get_domain_bus_and_slot(0, q->bus, PCI_DEVFN(q->slot, q->aud_fn));
++		if (aud) {
++			gmux_capture_one_pci_state(aud, q->vendor,
++						   &gmux_data->aud_saved_state,
++						   "dGPU audio");
++			pci_dev_put(aud);
++		}
++	}
++	pci_dev_put(dgpu);
++}
++
++static void gmux_restore_dgpu_pci_states(struct apple_gmux_data *gmux_data,
++					 struct pci_dev *dgpu,
++					 struct pci_dev *aud,
++					 const struct gmux_dgpu_wait_quirk *q)
++{
++	bool force_reload = gmux_data->s3_resumed;
++
++	gmux_data->s3_resumed = false;
++
++	/*
++	 * During S3 suspend while the dGPU is powered off (0xffffffff),
++	 * pci_pm_suspend_noirq() can overwrite saved_config_space (especially on
++	 * the companion HDMI audio function 01:00.1) with 0xffffffff garbage
++	 * (BAR0=0xffffc004, DevCtl MaxPayload=16384, LnkCtl ExtSynch+, CLS=0xff).
++	 * Reloading our pristine snapshot before drivers touch the endpoints
++	 * prevents CORB reset timeouts, PCIe FatalErr/UnsupReq, and post-S3
++	 * amdgpu ring gfx timeouts.
++	 */
++	if (dgpu && gmux_data->dgpu_saved_state &&
++	    (force_reload || !gmux_saved_state_valid(dgpu, q->vendor))) {
++		pci_load_saved_state(dgpu, gmux_data->dgpu_saved_state);
++		pr_info("gmux-wait: reloaded pristine PCI state for dGPU (%s)\n",
++			pci_name(dgpu));
++	}
++
++	if (aud && gmux_data->aud_saved_state &&
++	    (force_reload || !gmux_saved_state_valid(aud, q->vendor))) {
++		pci_load_saved_state(aud, gmux_data->aud_saved_state);
++		pci_restore_state(aud);
++		pci_load_saved_state(aud, gmux_data->aud_saved_state);
++		pr_info("gmux-wait: restored pristine PCI state for dGPU audio (%s)\n",
++			pci_name(aud));
++	}
++}
++
++static void gmux_wait_dgpu_pci_ready(struct apple_gmux_data *gmux_data,
++				     const struct gmux_dgpu_wait_quirk *q)
++{
++	struct pci_dev *dgpu;
++	struct pci_dev *aud = NULL;
++	unsigned long start_j = jiffies;
++	unsigned long deadline = start_j + msecs_to_jiffies(q->timeout_ms);
++	u32 gpu_id = ~0U;
++	u32 aud_id = ~0U;
++	bool gpu_ok = false;
++	bool aud_ok = true;
++
++	dgpu = pci_get_domain_bus_and_slot(0, q->bus, PCI_DEVFN(q->slot, q->fn));
++	if (!dgpu)
++		return;
++	if (q->aud_fn >= 0) {
++		aud = pci_get_domain_bus_and_slot(0, q->bus, PCI_DEVFN(q->slot, q->aud_fn));
++		aud_ok = !aud;
++	}
++
++	while (time_before(jiffies, deadline)) {
++		if (!gpu_ok) {
++			pci_read_config_dword(dgpu, PCI_VENDOR_ID, &gpu_id);
++			if (gmux_pci_vendor_matches(gpu_id, q->vendor))
++				gpu_ok = true;
++		}
++		if (!aud_ok) {
++			pci_read_config_dword(aud, PCI_VENDOR_ID, &aud_id);
++			if (gmux_pci_vendor_matches(aud_id, q->vendor))
++				aud_ok = true;
++		}
++		if (gpu_ok && aud_ok) {
++			/* Settle rail & PCIe link before driver accesses MMIO/atombios */
++			if (q->settle_ms)
++				msleep(q->settle_ms);
++			break;
++		}
++		msleep(10);
++	}
++
++	pr_info("gmux-wait: dGPU PCI %s in %u ms (gpu=0x%08x aud=0x%08x)\n",
++		(gpu_ok && aud_ok) ? "ready" : "timeout",
++		jiffies_to_msecs(jiffies - start_j), gpu_id, aud_id);
++
++	if (gpu_ok && aud_ok)
++		gmux_restore_dgpu_pci_states(gmux_data, dgpu, aud, q);
++
++	if (aud)
++		pci_dev_put(aud);
++	pci_dev_put(dgpu);
++}
++
++static bool gmux_dgpu_is_already_up(struct apple_gmux_data *gmux_data,
++				    const struct gmux_dgpu_wait_quirk *q)
++{
++	struct pci_dev *dgpu;
++	u32 gpu_id = ~0U;
++	bool up;
++
++	if (gmux_read8(gmux_data, GMUX_PORT_DISCRETE_POWER) != 0x03)
++		return false;
++
++	dgpu = pci_get_domain_bus_and_slot(0, q->bus, PCI_DEVFN(q->slot, q->fn));
++	if (!dgpu)
++		return false;
++	pci_read_config_dword(dgpu, PCI_VENDOR_ID, &gpu_id);
++	up = gmux_pci_vendor_matches(gpu_id, q->vendor);
++	pci_dev_put(dgpu);
++	return up;
++}
++
+ static int gmux_set_discrete_state(struct apple_gmux_data *gmux_data,
+ 				   enum vga_switcheroo_state state)
+ {
+-	reinit_completion(&gmux_data->powerchange_done);
++	const struct gmux_dgpu_wait_quirk *wait_q = gmux_get_dgpu_wait_quirk();
+ 
+ 	if (state == VGA_SWITCHEROO_ON) {
++		/* Avoid dropping power with 0x01 if dGPU is already alive on PCIe */
++		if (wait_q && gmux_dgpu_is_already_up(gmux_data, wait_q)) {
++			gmux_data->power_state = state;
++			pr_info("gmux-wait: dGPU already up, skipping 0x01 cycle\n");
++			return 0;
++		}
++		reinit_completion(&gmux_data->powerchange_done);
+ 		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 1);
+ 		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 3);
+ 		pr_debug("Discrete card powered up\n");
+ 	} else {
++		if (wait_q)
++			gmux_capture_dgpu_pci_states(gmux_data, wait_q);
++		reinit_completion(&gmux_data->powerchange_done);
+ 		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 1);
+ 		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 0);
+ 		pr_debug("Discrete card powered down\n");
+@@ -528,6 +779,9 @@
+ 	    !wait_for_completion_interruptible_timeout(&gmux_data->powerchange_done,
+ 						       msecs_to_jiffies(200)))
+ 		pr_warn("Timeout waiting for gmux switch to complete\n");
++
++	if (state == VGA_SWITCHEROO_ON && wait_q)
++		gmux_wait_dgpu_pci_ready(gmux_data, wait_q);
+ 
+ 	return 0;
+ }
+@@ -765,6 +1019,7 @@
+ 	struct pnp_dev *pnp = to_pnp_dev(dev);
+ 	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
+ 
++	gmux_data->s3_resumed = true;
+ 	gmux_enable_interrupts(gmux_data);
+ 	gmux_write_switch_state(gmux_data);
+ 	if (gmux_data->power_state == VGA_SWITCHEROO_OFF)
+@@ -1011,6 +1266,8 @@
+ 		release_mem_region(gmux_data->iostart, gmux_data->iolen);
+ 	} else
+ 		release_region(gmux_data->iostart, gmux_data->iolen);
++	kfree(gmux_data->dgpu_saved_state);
++	kfree(gmux_data->aud_saved_state);
+ 	apple_gmux_data = NULL;
+ 	kfree(gmux_data);
+ }

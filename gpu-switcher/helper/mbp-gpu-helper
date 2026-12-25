@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""
+mbp-gpu-helper - Privileged dual-GPU controller for Apple dual-GPU MacBook Pros.
+
+Tested on MacBookPro11,5 (Intel Iris Pro 5200 + AMD Radeon R9 M370X).
+Requires the apple-gmux-mbp115 DKMS module (or patched apple-gmux) for reliable
+live vgaswitcheroo OFF -> ON without atombios hangs.
+
+Auto-discovers discrete GPU PCI BDF, audio sibling function, DRM card/render
+nodes, and AC power supply node for portability across distributions and kernels.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+SW_PATH = Path("/sys/kernel/debug/vgaswitcheroo/switch")
+PCI_DEVICES_DIR = Path("/sys/bus/pci/devices")
+DRM_DIR = Path("/sys/class/drm")
+POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
+
+STATE_DIR = Path("/var/lib/mbp-gpu")
+MODE_FILE = STATE_DIR / "mode"
+DPM_POLICY_FILE = STATE_DIR / "dpm_policy"
+
+RUN_DIR = Path("/run/mbp-gpu")
+RUN_STATE = RUN_DIR / "state.json"
+LOCK_FILE = RUN_DIR / "lock"
+
+HELPER_API_VERSION = 3
+VALID_MODES = ("auto", "integrated", "discrete")
+VALID_DPM_POLICIES = ("auto", "high_on_ac")
+
+
+def read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return default
+
+
+def find_dgpu_pci() -> Path:
+    """Locate the discrete (non-Intel) display controller PCI sysfs path."""
+    preferred = PCI_DEVICES_DIR / "0000:01:00.0"
+    if preferred.exists():
+        cls = read_text(preferred / "class").lower()
+        vendor = read_text(preferred / "vendor").lower()
+        if cls.startswith(("0x0300", "0x0302")) and vendor not in ("", "0x8086"):
+            return preferred
+
+    if PCI_DEVICES_DIR.exists():
+        for dev in sorted(PCI_DEVICES_DIR.iterdir()):
+            cls = read_text(dev / "class").lower()
+            vendor = read_text(dev / "vendor").lower()
+            if cls.startswith(("0x0300", "0x0302")) and vendor not in ("", "0x8086"):
+                return dev
+    return preferred
+
+
+def find_dgpu_audio_pci(dgpu_pci: Path) -> Path | None:
+    """Locate the discrete GPU HDMI/DP audio sibling function (e.g. 01:00.1)."""
+    name = dgpu_pci.name
+    if "." not in name:
+        return None
+    base = name.rsplit(".", 1)[0]
+    for fn in ("1", "2", "3"):
+        cand = PCI_DEVICES_DIR / f"{base}.{fn}"
+        if cand.exists() and read_text(cand / "class").lower().startswith("0x0403"):
+            return cand
+    return None
+
+
+def find_dgpu_drm_nodes(dgpu_pci: Path) -> tuple[str | None, tuple[str, ...]]:
+    """Return (card_name, dev_paths) dynamically for the discrete GPU."""
+    drm_sub = dgpu_pci / "drm"
+    card_name: str | None = None
+    targets: list[str] = []
+    if drm_sub.exists():
+        for entry in sorted(drm_sub.iterdir()):
+            n = entry.name
+            if n.startswith("card") and "-" not in n:
+                card_name = n
+                targets.append(f"/dev/dri/{n}")
+            elif n.startswith("renderD"):
+                targets.append(f"/dev/dri/{n}")
+    return card_name, tuple(targets)
+
+
+def find_ac_online_path() -> Path | None:
+    """Locate the AC mains power_supply 'online' file."""
+    if not POWER_SUPPLY_DIR.exists():
+        return None
+    for entry in sorted(POWER_SUPPLY_DIR.iterdir()):
+        if read_text(entry / "type").lower() == "mains":
+            online = entry / "online"
+            if online.exists():
+                return online
+    return None
+
+
+DGPU_PCI = find_dgpu_pci()
+DGPU_AUDIO_PCI = find_dgpu_audio_pci(DGPU_PCI)
+AC_PATH = find_ac_online_path()
+
+
+def ensure_dirs() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o755)
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(RUN_DIR, 0o755)
+
+
+def write_text_atomic(path: Path, content: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def get_mode() -> str:
+    val = read_text(MODE_FILE, "auto").lower()
+    return val if val in VALID_MODES else "auto"
+
+
+def set_persisted_mode(mode: str) -> None:
+    write_text_atomic(MODE_FILE, mode + "\n", 0o644)
+
+
+def get_dpm_policy() -> str:
+    val = read_text(DPM_POLICY_FILE, "auto").lower()
+    return val if val in VALID_DPM_POLICIES else "auto"
+
+
+def set_persisted_dpm_policy(policy: str) -> None:
+    write_text_atomic(DPM_POLICY_FILE, policy + "\n", 0o644)
+
+
+def parse_switcheroo() -> dict:
+    info = {
+        "available": False,
+        "dgpu_power": "unknown",
+        "dis_audio_power": "unknown",
+        "igd_power": "unknown",
+        "raw": "",
+    }
+    if not SW_PATH.exists():
+        return info
+    raw = read_text(SW_PATH)
+    if not raw:
+        return info
+    info["available"] = True
+    info["raw"] = raw
+    for line in raw.splitlines():
+        parts = line.split(":")
+        if len(parts) < 4:
+            continue
+        chip = parts[1].strip()
+        pwr = parts[3].strip().lower()
+        if chip == "DIS":
+            info["dgpu_power"] = "off" if pwr == "off" else ("on" if pwr == "pwr" else pwr)
+        elif chip == "DIS-Audio":
+            info["dis_audio_power"] = pwr
+        elif chip == "IGD":
+            info["igd_power"] = pwr
+    return info
+
+
+def get_ac_online() -> bool:
+    return AC_PATH is not None and read_text(AC_PATH, "0") == "1"
+
+
+def get_pci_state(dev: Path | None = None) -> str:
+    target = DGPU_PCI if dev is None else dev
+    return read_text(target / "power_state", "unknown")
+
+
+def get_link_speed(dev: Path | None = None) -> str:
+    target = DGPU_PCI if dev is None else dev
+    return read_text(target / "current_link_speed", "Unknown")
+
+
+def is_dgpu_truly_on(sw: dict | None = None) -> bool:
+    """True ONLY when vgaswitcheroo reports ON AND PCIe link is live in D0."""
+    sw = sw if sw is not None else parse_switcheroo()
+    if sw["dgpu_power"] != "on":
+        return False
+    return get_pci_state() == "D0" and get_link_speed() not in ("", "Unknown")
+
+
+def get_external_displays() -> list[str]:
+    connected: list[str] = []
+    if not DRM_DIR.exists():
+        return connected
+    card_name, _ = find_dgpu_drm_nodes(DGPU_PCI)
+    if not card_name:
+        return connected
+    prefix = f"{card_name}-"
+    for status_file in sorted(DRM_DIR.glob(f"{prefix}*/status")):
+        conn = status_file.parent.name
+        if "eDP" in conn:
+            continue
+        if read_text(status_file) == "connected":
+            connected.append(conn.removeprefix(prefix))
+    return connected
+
+
+def get_busy_pids() -> list[dict]:
+    _, targets = find_dgpu_drm_nodes(DGPU_PCI)
+    if not targets:
+        return []
+    busy: list[dict] = []
+    seen: set[int] = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            for fd in (entry / "fd").iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if target in targets:
+                    if pid not in seen:
+                        seen.add(pid)
+                        comm = read_text(entry / "comm", "unknown")
+                        busy.append({"pid": pid, "comm": comm, "device": target})
+                    break
+        except (PermissionError, FileNotFoundError, OSError):
+            continue
+    busy.sort(key=lambda x: x["pid"])
+    return busy
+
+
+def write_sysfs(path: Path, value: str) -> bool:
+    try:
+        path.write_text(value + "\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def wait_for_dgpu_state(target: str, timeout_s: float = 3.5) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        sw = parse_switcheroo()
+        if target == "on" and is_dgpu_truly_on(sw):
+            return True
+        if target == "off" and sw["dgpu_power"] == "off":
+            return True
+        time.sleep(0.05)
+    sw = parse_switcheroo()
+    return is_dgpu_truly_on(sw) if target == "on" else (sw["dgpu_power"] == "off")
+
+
+def apply_dpm(mode: str | None = None, policy: str | None = None) -> tuple[str, str]:
+    sw = parse_switcheroo()
+    if not is_dgpu_truly_on(sw):
+        return ("off", "off") if sw["dgpu_power"] == "off" else ("unknown", "unknown")
+
+    mode = mode or get_mode()
+    policy = policy or get_dpm_policy()
+    ac = get_ac_online()
+
+    if not ac:
+        target_state = "battery"
+        target_level = "auto"
+    elif mode == "discrete" and policy == "high_on_ac":
+        target_state = "performance"
+        target_level = "high"
+    else:
+        target_state = "balanced"
+        target_level = "auto"
+
+    dpm_state_path = DGPU_PCI / "power_dpm_state"
+    dpm_level_path = DGPU_PCI / "power_dpm_force_performance_level"
+
+    if dpm_state_path.exists():
+        write_sysfs(dpm_state_path, target_state)
+    if dpm_level_path.exists():
+        write_sysfs(dpm_level_path, target_level)
+
+    return (read_text(dpm_state_path, "unknown"), read_text(dpm_level_path, "unknown"))
+
+
+def build_state(last_action: str = "", last_error: str = "") -> dict:
+    sw = parse_switcheroo()
+    dgpu_on = is_dgpu_truly_on(sw)
+    dpm_state = "off"
+    dpm_level = "off"
+    if dgpu_on:
+        dpm_state = read_text(DGPU_PCI / "power_dpm_state", "unknown")
+        dpm_level = read_text(DGPU_PCI / "power_dpm_force_performance_level", "unknown")
+
+    card_name, _ = find_dgpu_drm_nodes(DGPU_PCI)
+    return {
+        "api_version": HELPER_API_VERSION,
+        "mode": get_mode(),
+        "dpm_policy": get_dpm_policy(),
+        "vgaswitcheroo_available": sw["available"],
+        "dgpu_bdf": DGPU_PCI.name,
+        "dgpu_vendor": read_text(DGPU_PCI / "vendor", "unknown").lower(),
+        "dgpu_drm_card": card_name or "",
+        "dgpu_power": "on" if dgpu_on else "off",
+        "dis_audio_power": sw["dis_audio_power"],
+        "igd_power": sw["igd_power"],
+        "pci_state": get_pci_state(),
+        "link_speed": get_link_speed(),
+        "dis_audio_pci_state": get_pci_state(DGPU_AUDIO_PCI) if DGPU_AUDIO_PCI else "absent",
+        "dpm_state": dpm_state,
+        "dpm_level": dpm_level,
+        "ac_online": get_ac_online(),
+        "external_displays": get_external_displays() if dgpu_on else [],
+        "busy_pids": get_busy_pids() if dgpu_on else [],
+        "last_action": last_action,
+        "last_error": last_error,
+        "updated_at": round(time.time(), 3),
+    }
+
+
+def save_state(state: dict) -> None:
+    write_text_atomic(RUN_STATE, json.dumps(state, indent=2) + "\n", 0o644)
+
+
+def power_on_dgpu(mode: str | None = None) -> tuple[bool, str, str]:
+    sw = parse_switcheroo()
+    if not sw["available"]:
+        return (False, "", "vgaswitcheroo_unavailable")
+    if is_dgpu_truly_on(sw):
+        apply_dpm(mode=mode)
+        return (True, "dgpu_already_on", "")
+    if not write_sysfs(SW_PATH, "ON"):
+        return (False, "", "write_failed")
+    if not wait_for_dgpu_state("on", timeout_s=3.5):
+        return (False, "dgpu_wake_failed", "wake_failed")
+    apply_dpm(mode=mode)
+    return (True, "dgpu_powered_on", "")
+
+
+def power_off_dgpu(force: bool = False) -> tuple[bool, str, str]:
+    sw = parse_switcheroo()
+    if not sw["available"]:
+        return (False, "", "vgaswitcheroo_unavailable")
+    if sw["dgpu_power"] == "off":
+        return (True, "dgpu_already_off", "")
+
+    if not force:
+        ext = get_external_displays()
+        if ext:
+            return (False, "blocked_external_display", f"external_display:{','.join(ext)}")
+        busy = get_busy_pids()
+        if busy:
+            names = ",".join(f"{b['comm']}({b['pid']})" for b in busy[:4])
+            return (False, "blocked_busy", f"busy:{names}")
+
+    if not write_sysfs(SW_PATH, "OFF"):
+        return (False, "", "write_failed")
+    if not wait_for_dgpu_state("off", timeout_s=3.0):
+        return (False, "dgpu_off_timeout", "off_timeout")
+    return (True, "dgpu_powered_off", "")
+
+
+def cmd_check_displays() -> tuple[int, dict]:
+    sw = parse_switcheroo()
+    if not sw["available"]:
+        st = build_state("check_displays", "vgaswitcheroo_unavailable")
+        save_state(st)
+        return (1, st)
+
+    was_off = not is_dgpu_truly_on(sw)
+    if was_off:
+        ok, act, err = power_on_dgpu()
+        if not ok:
+            st = build_state(act, err)
+            save_state(st)
+            return (1, st)
+        time.sleep(0.5)
+
+    ext = get_external_displays()
+    if ext:
+        st = build_state(f"external_display_found:{','.join(ext)}", "")
+        save_state(st)
+        return (0, st)
+
+    if was_off and get_mode() != "discrete":
+        ok, act, err = power_off_dgpu(force=False)
+        st = build_state("no_external_display_powered_off" if ok else act, err)
+        save_state(st)
+        return (0 if ok else 1, st)
+
+    st = build_state("no_external_display", "")
+    save_state(st)
+    return (0, st)
+
+
+def cmd_boot_apply() -> tuple[int, dict]:
+    mode = get_mode()
+    ready = False
+    for _ in range(120):
+        sw = parse_switcheroo()
+        if sw["available"] and sw["dgpu_power"] in ("on", "off"):
+            ready = True
+            break
+        time.sleep(0.05)
+
+    if not ready:
+        st = build_state("boot_vgaswitcheroo_timeout", "vgaswitcheroo_unavailable")
+        save_state(st)
+        return (0, st)
+
+    if mode == "discrete":
+        ok, act, err = power_on_dgpu(mode="discrete")
+        st = build_state(f"boot_discrete:{act}", err)
+    else:
+        ok, act, err = power_off_dgpu(force=True)
+        st = build_state(f"boot_{mode}:{act}", err)
+    save_state(st)
+    return (0, st)
+
+
+def cmd_pre_suspend() -> tuple[int, dict]:
+    """Power dGPU OFF cleanly before S3 deep sleep so amdgpu pci_pm_resume
+    never hits ring gfx test failed (-110) after Apple EFI cuts rail power.
+    The post-resume hook calls resume-apply, which wakes it cleanly via
+    apple-gmux-mbp115 (53 ms PCIe ready, ~1.2 s full ON, zero errors)."""
+    flag = Path("/run/macbook-sleep-dgpu-was-off")
+    sw = parse_switcheroo()
+    if not sw["available"]:
+        st = build_state("pre_suspend_no_sw", "")
+        save_state(st)
+        return (0, st)
+
+    if sw["dgpu_power"] == "off":
+        write_text_atomic(flag, "1\n", 0o644)
+        st = build_state("pre_suspend_already_off", "")
+    else:
+        try:
+            flag.unlink()
+        except OSError:
+            pass
+        ok, act, err = power_off_dgpu(force=True)
+        st = build_state(f"pre_suspend_off:{act}", err)
+    save_state(st)
+    return (0, st)
+
+
+def cmd_resume_apply() -> tuple[int, dict]:
+    """Restore persisted dual-GPU mode after S3 resume.
+
+    Works cleanly with pre-suspend (powers dGPU OFF before S3) + apple-gmux-mbp115
+    v1.1 (caches and restores pristine PCI config state for dGPU + audio across S3).
+    """
+    mode = get_mode()
+    dgpu_was_off_flag = Path("/run/macbook-sleep-dgpu-was-off")
+    was_off = dgpu_was_off_flag.exists()
+    if was_off:
+        try:
+            dgpu_was_off_flag.unlink()
+        except OSError:
+            pass
+
+    sw = parse_switcheroo()
+    if mode == "discrete" or (mode == "auto" and not was_off):
+        if is_dgpu_truly_on(sw):
+            apply_dpm(mode=mode)
+            st = build_state("resume_dpm_restored", "")
+        else:
+            ok, act, err = power_on_dgpu(mode=mode)
+            st = build_state(f"resume_on:{act}", err)
+    else:
+        if sw["dgpu_power"] == "off":
+            st = build_state("resume_remained_off", "")
+        else:
+            ok, act, err = power_off_dgpu(force=True)
+            st = build_state(f"resume_off:{act}", err)
+
+    save_state(st)
+    return (0, st)
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print(json.dumps({"error": "must_run_as_root"}))
+        return 1
+
+    args = sys.argv[1:]
+    if not args:
+        print(json.dumps({"error": "missing_command"}))
+        return 2
+
+    cmd = args[0]
+    force = "--force" in args[1:]
+    keep_on = "--keep-on" in args[1:]
+
+    ensure_dirs()
+    with open(LOCK_FILE, "w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+        rc = 0
+        if cmd == "status":
+            st = build_state("status", "")
+            save_state(st)
+        elif cmd == "set-mode":
+            if len(args) < 2 or args[1] not in VALID_MODES:
+                print(json.dumps({"error": "invalid_mode", "valid": list(VALID_MODES)}))
+                return 2
+            new_mode = args[1]
+            if new_mode == "discrete":
+                set_persisted_mode(new_mode)
+                ok, act, err = power_on_dgpu(mode=new_mode)
+                rc = 0 if ok else 1
+                st = build_state(act, err)
+            elif new_mode == "integrated":
+                ok, act, err = power_off_dgpu(force=force)
+                if ok:
+                    set_persisted_mode(new_mode)
+                    rc = 0
+                else:
+                    rc = 1
+                st = build_state(act, err)
+            else:  # auto
+                set_persisted_mode(new_mode)
+                if is_dgpu_truly_on():
+                    if keep_on:
+                        apply_dpm(mode="auto")
+                        st = build_state("mode_auto_dpm_relaxed", "")
+                    else:
+                        ok, act, err = power_off_dgpu(force=False)
+                        if ok:
+                            st = build_state("mode_auto_powered_off", "")
+                        else:
+                            apply_dpm(mode="auto")
+                            st = build_state(f"mode_auto_kept_on:{act}", "")
+                else:
+                    st = build_state("mode_auto_igpu", "")
+                rc = 0
+            save_state(st)
+        elif cmd == "dgpu-on":
+            ok, act, err = power_on_dgpu()
+            rc = 0 if ok else 1
+            st = build_state(act, err)
+            save_state(st)
+        elif cmd == "dgpu-off":
+            ok, act, err = power_off_dgpu(force=force)
+            rc = 0 if ok else 1
+            st = build_state(act, err)
+            save_state(st)
+        elif cmd == "set-dpm-policy":
+            if len(args) < 2 or args[1] not in VALID_DPM_POLICIES:
+                print(json.dumps({"error": "invalid_dpm_policy", "valid": list(VALID_DPM_POLICIES)}))
+                return 2
+            set_persisted_dpm_policy(args[1])
+            apply_dpm(policy=args[1])
+            st = build_state(f"dpm_policy:{args[1]}", "")
+            save_state(st)
+        elif cmd == "apply-dpm":
+            dpm_s, dpm_l = apply_dpm()
+            st = build_state(f"apply_dpm:{dpm_s}/{dpm_l}", "")
+            save_state(st)
+        elif cmd == "check-displays":
+            rc, st = cmd_check_displays()
+        elif cmd == "boot-apply":
+            rc, st = cmd_boot_apply()
+        elif cmd == "pre-suspend":
+            rc, st = cmd_pre_suspend()
+        elif cmd == "resume-apply":
+            rc, st = cmd_resume_apply()
+        else:
+            print(json.dumps({"error": "unknown_command", "cmd": cmd}))
+            return 2
+
+        print(json.dumps(st))
+        return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

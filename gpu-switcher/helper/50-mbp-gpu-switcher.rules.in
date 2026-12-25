@@ -1,0 +1,9 @@
+// Allow user '@TARGET_USER@' (including systemd --user mbp-gpu-sync daemon,
+// GNOME Shell, and CLI) to run ONLY /usr/local/sbin/mbp-gpu-helper without
+// password prompts.
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.mbp.gpu-switcher.helper" &&
+        subject.user === "@TARGET_USER@") {
+        return polkit.Result.YES;
+    }
+});

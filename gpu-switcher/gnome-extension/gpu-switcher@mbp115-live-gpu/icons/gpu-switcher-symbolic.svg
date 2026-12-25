@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <g fill="#2e3436">
+    <!-- Top pins -->
+    <rect x="4" y="1" width="1.5" height="2" rx="0.5"/>
+    <rect x="7.25" y="1" width="1.5" height="2" rx="0.5"/>
+    <rect x="10.5" y="1" width="1.5" height="2" rx="0.5"/>
+    <!-- Bottom pins -->
+    <rect x="4" y="13" width="1.5" height="2" rx="0.5"/>
+    <rect x="7.25" y="13" width="1.5" height="2" rx="0.5"/>
+    <rect x="10.5" y="13" width="1.5" height="2" rx="0.5"/>
+    <!-- Left pins -->
+    <rect x="1" y="4" width="2" height="1.5" rx="0.5"/>
+    <rect x="1" y="7.25" width="2" height="1.5" rx="0.5"/>
+    <rect x="1" y="10.5" width="2" height="1.5" rx="0.5"/>
+    <!-- Right pins -->
+    <rect x="13" y="4" width="2" height="1.5" rx="0.5"/>
+    <rect x="13" y="7.25" width="2" height="1.5" rx="0.5"/>
+    <rect x="13" y="10.5" width="2" height="1.5" rx="0.5"/>
+    <!-- Outer package -->
+    <path d="M4.5 3C3.67 3 3 3.67 3 4.5v7C3 12.33 3.67 13 4.5 13h7c.83 0 1.5-.67 1.5-1.5v-7C13 3.67 12.33 3 11.5 3h-7zm.5 2h6v6H5V5z"/>
+    <!-- Inner die -->
+    <rect x="6.5" y="6.5" width="3" height="3" rx="0.6"/>
+  </g>
+</svg>

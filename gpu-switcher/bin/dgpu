@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+
+HELPER="/usr/local/sbin/mbp-gpu-helper"
+CMD="${1:-status}"
+shift || true
+
+run_helper() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$HELPER" "$@"
+  elif command -v pkexec >/dev/null 2>&1; then
+    pkexec "$HELPER" "$@"
+  else
+    sudo "$HELPER" "$@"
+  fi
+}
+
+case "$CMD" in
+  status)
+    echo "=== Dual-GPU Status ==="
+    if [[ -x "$HELPER" ]]; then
+      run_helper status | python3 -m json.tool 2>/dev/null || run_helper status
+    else
+      echo "Helper not installed: $HELPER" >&2
+      exit 1
+    fi
+    if command -v sensors >/dev/null 2>&1; then
+      sensors 2>/dev/null | grep -E 'edge:|Package id 0:' || true
+    fi
+    if command -v upower >/dev/null 2>&1; then
+      BAT_PATH="$(upower -e 2>/dev/null | grep -m1 battery_BAT || true)"
+      if [[ -n "$BAT_PATH" ]]; then
+        upower -i "$BAT_PATH" 2>/dev/null | grep -E 'state:|energy-rate:|percentage:|time to empty:' || true
+      fi
+    fi
+    ;;
+  on)
+    run_helper dgpu-on "$@"
+    ;;
+  off)
+    run_helper dgpu-off "$@"
+    ;;
+  auto|integrated|discrete)
+    run_helper set-mode "$CMD" "$@"
+    ;;
+  check-displays)
+    run_helper check-displays
+    ;;
+  run)
+    if [[ -x "${HOME}/.local/bin/gpu-run" ]]; then
+      exec "${HOME}/.local/bin/gpu-run" "$@"
+    elif command -v gpu-run >/dev/null 2>&1; then
+      exec gpu-run "$@"
+    else
+      echo "gpu-run not found in ~/.local/bin or PATH" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Usage: dgpu [status|on|off|auto|integrated|discrete|check-displays|run <cmd>]" >&2
+    exit 2
+    ;;
+esac

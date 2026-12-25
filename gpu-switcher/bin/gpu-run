@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""
+gpu-run - Run any command live on the discrete GPU of a dual-GPU MacBook Pro.
+
+Wakes the dGPU live (~1.2 s on MacBookPro11,5 via apple-gmux-mbp115 DKMS) if
+powered off, launches with DRI_PRIME set to the detected discrete PCI slot
+(and AMD_VULKAN_ICD=RADV for AMD dGPUs), leaving Intel VA-API (e.g.
+LIBVA_DRIVER_NAME=i965) intact, and releases on exit so Auto mode powers the
+dGPU back OFF (0W) after the idle cooldown.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+SOCK_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "mbp-gpu" / "ctl.sock"
+PCI_DEVICES_DIR = Path("/sys/bus/pci/devices")
+
+
+def read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return default
+
+
+def find_dgpu() -> tuple[str, str]:
+    preferred = PCI_DEVICES_DIR / "0000:01:00.0"
+    if preferred.exists():
+        cls = read_text(preferred / "class").lower()
+        vendor = read_text(preferred / "vendor").lower()
+        if cls.startswith(("0x0300", "0x0302")) and vendor not in ("", "0x8086"):
+            return preferred.name, vendor
+    if PCI_DEVICES_DIR.exists():
+        for dev in sorted(PCI_DEVICES_DIR.iterdir()):
+            cls = read_text(dev / "class").lower()
+            vendor = read_text(dev / "vendor").lower()
+            if cls.startswith(("0x0300", "0x0302")) and vendor not in ("", "0x8086"):
+                return dev.name, vendor
+    return "0000:01:00.0", "0x1002"
+
+
+def send_ctl(payload: dict, timeout_s: float = 15.0) -> dict:
+    if not SOCK_PATH.exists():
+        return {"error": "daemon_not_running"}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout_s)
+            s.connect(str(SOCK_PATH))
+            s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            data = b""
+            while b"\n" not in data and len(data) < 65536:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            return json.loads(data.decode("utf-8").strip() or "{}")
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("Usage: gpu-run <command> [args...]", file=sys.stderr)
+        return 2
+
+    bdf, vendor = find_dgpu()
+    child_env = os.environ.copy()
+    child_env["DRI_PRIME"] = f"pci-{bdf.replace(':', '_').replace('.', '_')}"
+    if vendor == "0x1002":
+        child_env.setdefault("AMD_VULKAN_ICD", "RADV")
+
+    my_pid = os.getpid()
+    resp = send_ctl({"cmd": "job-start", "pid": my_pid})
+    if resp.get("dgpu_power") != "on":
+        print(
+            f"gpu-run: failed to wake discrete GPU ({resp.get('last_error') or resp.get('error')})",
+            file=sys.stderr,
+        )
+        return 1
+
+    proc = subprocess.Popen(sys.argv[1:], env=child_env)
+
+    def _forward(signum, _frame):
+        try:
+            proc.send_signal(signum)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGINT, _forward)
+    signal.signal(signal.SIGTERM, _forward)
+
+    try:
+        return proc.wait()
+    finally:
+        send_ctl({"cmd": "job-end", "pid": my_pid}, timeout_s=3.0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

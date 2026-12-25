@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in the kernel patch, DKMS package, scripts, or GNOME extension.
+title: "[Bug] Short summary"
+labels: ["bug"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: MacBook Pro Model & Kernel
+      placeholder: e.g. MacBookPro11,5, Linux 7.4.0-3-cachyos
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - apple-gmux patch / DKMS
+        - mbp115-ddi4 DKMS
+        - probe-gmux-power.sh
+        - gpu-switcher (helper / sync / gpu-run / dgpu CLI)
+        - GNOME Shell extension
+        - Documentation / install scripts
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: What happened & how to reproduce
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant sanitized logs (dmesg / journalctl)
+      render: text
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy Check
+      options:
+        - label: I scrubbed usernames, emails, hostnames, serial numbers, UUIDs, and private IPs.
+          required: true

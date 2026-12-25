@@ -1,0 +1,23 @@
+# mbp115-live-gpu
+
+> Zero-reboot live discrete GPU power-cycling (`0W <-> ON`) and PRIME switching on MacBookPro11,5 (Mid 2015 15" Retina: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB) under Linux, fixing the apple-gmux power-on PCIe readiness race (internal Retina panel stays on Intel `i915`).
+
+## Key Technical Facts
+- Root cause 1: stock `apple-gmux.c` (`gmux_set_discrete_state`) writes `0x01 -> 0x03` to `GMUX_PORT_DISCRETE_POWER` (`0x50`) and returns after the ACPI GPE (~6 ms), while PCIe Gen 3 link + `01:00.0` (`1002:6821`) + `01:00.1` (`1002:aab0`) take 39-55 ms to appear.
+- Result without fix: `amdgpu` calls `pci_set_power_state(D0)` on `0xffffffff`, causing `Unable to change power state from D3cold to D0, device inaccessible`, `atombios stuck in loop for more than 20secs aborting`, `ring gfx test failed (-110)`, `MESA: error: amdgpu: Cannot create addrlib`, and `sdma1` reset loops.
+- Root cause 2 (S3): during S3 sleep while dGPU is powered off (`0xffffffff`), `pci_pm_suspend_noirq()` overwrites companion audio `01:00.1` `saved_config_space` with `0xffffffff` garbage (`BAR0=0xffffc004`, `CLS=0xff`, `MaxPayload=16384`, `ExtSynch+`), causing `CORB reset timeout#2, CORBRP = 65535`, PCIe `FatalErr+`/`UnsupReq+`, and post-S3 `amdgpu ring gfx timeout` (`signaled seq=14, emitted seq=18`).
+- Trap 1: re-writing `0x01` to gmux `0x50` while already `0x03` drops the dGPU back to `0xffffffff`.
+- Trap 2: NEVER unbind `snd_hda_intel` (`0000:01:00.1`) while in `D3cold` / `0xffffffff` (causes uninterruptible D-sleep shutdown hang).
+- Fix: DMI-guarded `apple-gmux` helper (`+226` lines incl. quirk table & S3 PCI saved-state cache/restore) polling PCI config ready + 30 ms settle and restoring pristine `pci_saved_state` for both `01:00.0` and `01:00.1` (`53 ms` PCIe ready, `~1.36 s` live OFF->ON, `~0.76 s` immediate `discrete->auto` OFF, and clean S3 sleep/resume in BOTH `Auto/Off` and `AMD/On` modes with `pre-suspend` + `resume-apply`).
+
+## Important Files
+- [README.md](README.md): Root cause, exact dmesg errors, benchmarks, compatibility matrix, quickstart.
+- [patches/0001-apple-gmux-wait-dgpu-pci-ready.patch](patches/0001-apple-gmux-wait-dgpu-pci-ready.patch): Minimal upstream-style kernel patch.
+- [patches/0002-apple-gmux-force-igd.patch](patches/0002-apple-gmux-force-igd.patch): Optional `force_igd` + `vga_set_default_device()` patch (credits t2linux).
+- [dkms/apple-gmux-mbp115/](dkms/apple-gmux-mbp115/): DKMS module (`apple-gmux-mbp115`).
+- [dkms/mbp115-ddi4/](dkms/mbp115-ddi4/): DKMS early `DDI_A_4_LANES` workaround for `MODE_CLOCK_HIGH` black screen.
+- [tools/probe-gmux-power.sh](tools/probe-gmux-power.sh): Safe universal timing probe with anonymized `--report` mode.
+- [gpu-switcher/](gpu-switcher/): Portable `mbp-gpu-helper`, `mbp-gpu-sync`, `gpu-run`, `dgpu` CLI, Polkit, systemd units, and GNOME 50/51 Quick Settings extension.
+- [skills/macbook-gpu-port/SKILL.md](skills/macbook-gpu-port/SKILL.md): Installable AI-agent skill for safe setup and porting to other MacBook Pros.
+- [AGENTS.md](AGENTS.md): Safety and PR rules for coding agents.
+- [DISCLAIMER.md](DISCLAIMER.md): GPL-2.0-only AS-IS warranty disclaimer.

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Check Compatibility & Root Cause (README)
+    url: https://github.com/bebe777kibb/mbp115-live-gpu#readme
+    about: Please review the tested matrix, exact dmesg errors, and snd_hda_intel safety warning first.
+  - name: AI-Agent Porting Skill
+    url: https://github.com/bebe777kibb/mbp115-live-gpu/blob/main/skills/macbook-gpu-port/SKILL.md
+    about: Safe step-by-step instructions for humans and AI coding agents to test other MacBook Pros.

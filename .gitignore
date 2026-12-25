@@ -1,0 +1,29 @@
+# Kernel / DKMS build artifacts
+*.ko
+*.ko.zst
+*.o
+*.o.d
+*.cmd
+*.mod
+*.mod.c
+*.mod.o
+*.mod.S
+*.order
+*.symvers
+modules.order
+Module.symvers
+.tmp_versions/
+
+# Python / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local runtime / backup / editor files
+*.tmp
+*.bak
+*.swp
+*~
+.DS_Store
+.vscode/
+.idea/

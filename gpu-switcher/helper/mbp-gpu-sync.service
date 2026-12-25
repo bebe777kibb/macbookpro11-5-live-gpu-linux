@@ -1,0 +1,12 @@
+[Unit]
+Description=Event-driven live dual-GPU mode manager for Apple MacBook Pro
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mbp-gpu-sync
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
