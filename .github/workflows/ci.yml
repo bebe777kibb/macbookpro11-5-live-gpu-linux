@@ -24,7 +24,7 @@ jobs:
 
       - name: Python syntax check
         run: |
-          python3 -m py_compile \
+          PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile \
             gpu-switcher/helper/mbp-gpu-helper \
             gpu-switcher/bin/mbp-gpu-sync \
             gpu-switcher/bin/gpu-run
