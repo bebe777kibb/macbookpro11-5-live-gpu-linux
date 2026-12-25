@@ -3,7 +3,7 @@ name: macbook-gpu-port
 description: >-
   Safely diagnose, configure, test, and port zero-reboot dual-GPU live switching
   (apple-gmux PCIe wake-wait fix, mbp115-ddi4, and gpu-switcher) on dual-GPU
-  Intel MacBook Pros running Linux. Use when setting up mbp115-live-gpu,
+  Intel MacBook Pros running Linux. Use when setting up macbookpro11-5-live-gpu-linux,
   measuring gmux power-on timing, fixing atombios/D3cold wake failures, or
   preparing an anonymized GitHub hardware report or minimal PR for another
   MacBook Pro model.
@@ -12,7 +12,7 @@ description: >-
 # MacBook Pro Live Dual-GPU Setup & Porting Skill
 
 Use this skill whenever a user asks you to install, debug, tune, or port
-`mbp115-live-gpu` on a dual-GPU Intel MacBook Pro running Linux.
+`macbookpro11-5-live-gpu-linux` on a dual-GPU Intel MacBook Pro running Linux.
 
 ## Hard Safety Rules (NEVER violate)
 1. **NEVER unbind `snd_hda_intel` on the dGPU audio function (e.g. `0000:01:00.1`) while the dGPU is in `D3cold` / `0xffffffff`.** `azx_remove()` enters uninterruptible `D`-sleep trying to runtime-resume a powered-off device, hanging shutdown/reboot until forced power-off.

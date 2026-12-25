@@ -1,6 +1,6 @@
-# mbp115-live-gpu
+# macbookpro11-5-live-gpu-linux
 
-> Zero-reboot live discrete GPU power-cycling (`0W <-> ON`) and PRIME switching on MacBookPro11,5 (Mid 2015 15" Retina: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB) under Linux, fixing the apple-gmux power-on PCIe readiness race (internal Retina panel stays on Intel `i915`).
+> Zero-reboot, macOS-style live discrete GPU power-cycling (`0W <-> ON`), clean S3 deep sleep/resume, and PRIME switching on MacBookPro11,5 (Mid 2015 15" Retina A1398: Core i7-4870HQ tested / same board as i7-4980HQ, Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB) under Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu), fixing the apple-gmux power-on PCIe readiness race and S3 PCI config corruption (internal Retina panel stays on Intel `i915`). Replaces reboot-only `0xbb/gpu-switch` + `dgpu-off` workflows.
 
 ## Key Technical Facts
 - Root cause 1: stock `apple-gmux.c` (`gmux_set_discrete_state`) writes `0x01 -> 0x03` to `GMUX_PORT_DISCRETE_POWER` (`0x50`) and returns after the ACPI GPE (~6 ms), while PCIe Gen 3 link + `01:00.0` (`1002:6821`) + `01:00.1` (`1002:aab0`) take 39-55 ms to appear.

@@ -1,14 +1,14 @@
-# mbp115-live-gpu
+# Conmutación de GPU en vivo sin reiniciar y arreglo S3 en MacBookPro11,5 (MacBook Pro 15" Mid 2015) en Linux
 
 [English](README.md) · [Русский](README.ru.md) · [中文](README.zh-CN.md) · **Español**
 
-**Conmutación dinámica de GPU discreta sin reiniciar (`0W ↔ ON`), suspensión profunda S3 limpia y offload PRIME en MacBook Pro (Mid 2015 15" Retina, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) bajo Linux.**
+**Conmutación dinámica estilo macOS de GPU discreta sin reiniciar (`0W ↔ ON`), suspensión profunda S3 limpia y offload PRIME en MacBook Pro (Retina, 15-inch, Mid 2015, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) bajo Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu — alternativa sin reinicio a `0xbb/gpu-switch` / `dgpu-off`).**
 
 Durante años, la comunidad Linux asumió que tras ejecutar `echo OFF > /sys/kernel/debug/vgaswitcheroo/switch` en un `MacBookPro11,5` era imposible volver a despertar la AMD R9 M370X sin reiniciar, y que tras la suspensión profunda S3 el primer renderizado 3D bloqueaba el controlador. Este repositorio documenta las **tres causas raíz medidas**, incluye el **parche/DKMS `apple-gmux` protegido por DMI** (`+226` líneas, con restauración de estado PCI tras S3), el módulo **`mbp115-ddi4`** contra pantalla negra, una **sonda segura de tiempos** para otros MacBook Pro, la **suite portátil + extensión GNOME 50/51** y una **Skill instalable para agentes de IA**.
 
 > **Alcance:** El panel interno Retina eDP permanece en la **Intel Iris Pro 5200** (`force_igd=1` + `mbp115-ddi4`), mientras la **AMD R9 M370X** se enciende y apaga en caliente (`0W ↔ ON` sin reiniciar) para `gpu-run`, `DRI_PRIME` y monitores externos.
 >
-> **Aviso legal (`GPL-2.0-only`, AS-IS):** Probado **únicamente** en un `MacBookPro11,5` físico (`Linux 7.4.0-3-cachyos`, GNOME Shell `51.2` Wayland). Mantén siempre un kernel de respaldo en tu gestor de arranque. Ver [`DISCLAIMER.md`](DISCLAIMER.md).
+> **Aviso legal (`GPL-2.0-only`, AS-IS):** Probado **únicamente** en un `MacBookPro11,5` físico (**Intel Core i7-4870HQ**, `Linux 7.4.0-3-cachyos`, GNOME Shell `51.2` Wayland; la variante BTO **Core i7-4980HQ** comparte exactamente la misma placa base, Iris Pro 5200, R9 M370X y `gmux` v4.0.20). Mantén siempre un kernel de respaldo en tu gestor de arranque. Ver [`DISCLAIMER.md`](DISCLAIMER.md).
 
 ---
 

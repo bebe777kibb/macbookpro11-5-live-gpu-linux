@@ -1,14 +1,14 @@
-# mbp115-live-gpu
+# MacBookPro11,5 (2015 中 15" MacBook Pro) Linux 双显卡免重启热切换与 S3 休眠修复
 
 [English](README.md) · [Русский](README.ru.md) · **中文** · [Español](README.es.md)
 
-**在 Linux 下为 MacBook Pro（2015 年中 15 英寸 Retina，`A1398`，`MacBookPro11,5`：Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT）实现无需重启的独立显卡热启停（`0W ↔ ON`）、完整 S3 深度休眠/唤醒与 PRIME 动态切换。**
+**在 Linux（Arch Linux、CachyOS、Omarchy、Fedora、Ubuntu）下为 MacBook Pro（2015 年中 15 英寸 Retina，`A1398`，`MacBookPro11,5`：Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT）实现类似 macOS 的独立显卡免重启热启停（`0W ↔ ON`）、完整 S3 深度休眠/唤醒与 PRIME 动态切换（替代需重启的 `0xbb/gpu-switch` / `dgpu-off` 方案）。**
 
 多年来，Linux 社区普遍认为在 `MacBookPro11,5` 上执行 `echo OFF > /sys/kernel/debug/vgaswitcheroo/switch` 关闭 AMD 独显后无法在不重启的情况下重新唤醒，且深度休眠（S3）后首次 3D 渲染会直接卡死。本仓库给出了**三个经实测验证的根因**、**带 DMI 保护的 `apple-gmux` 内核补丁与 DKMS 模块**（`+226` 行，含 S3 PCI 状态缓存与恢复）、解决 Intel 黑屏的 **`mbp115-ddi4`**、适用于其他 MacBook Pro 的**安全硬件时序探测脚本**、**便携式热切换套件 + GNOME 50/51 快捷设置扩展**，以及**可供 AI 编程代理安装的 Skill**。
 
 > **范围说明：** 内置 Retina eDP 屏幕保持由 **Intel Iris Pro 5200** 驱动（`force_igd=1` + `mbp115-ddi4`），**AMD R9 M370X** 可在不重启的情况下实时上下电（`0W ↔ ON`）用于 `gpu-run`、`DRI_PRIME` 渲染与外接显示器；不会在 Wayland 运行时热切换内置屏幕的硬件多路复用器。
 >
-> **免责声明（`GPL-2.0-only`，按现状提供 AS-IS）：** 仅在一台 `MacBookPro11,5`（`Linux 7.4.0-3-cachyos`，GNOME Shell `51.2` Wayland）上通过实测。安装树外内核模块存在风险，请务必在引导菜单中保留备用原版内核。详见 [`DISCLAIMER.md`](DISCLAIMER.md)。
+> **免责声明（`GPL-2.0-only`，按现状提供 AS-IS）：** 仅在一台 `MacBookPro11,5`（**Core i7-4870HQ**，`Linux 7.4.0-3-cachyos`，GNOME Shell `51.2` Wayland；同款高配 **Core i7-4980HQ** 版本采用相同主板、Iris Pro 5200、R9 M370X 与 `gmux` v4.0.20）上通过实测。安装树外内核模块存在风险，请务必在引导菜单中保留备用原版内核。详见 [`DISCLAIMER.md`](DISCLAIMER.md)。
 
 ---
 

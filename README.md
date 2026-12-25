@@ -1,10 +1,10 @@
-# mbp115-live-gpu
+# MacBookPro11,5 Live GPU Switching & S3 Sleep Fix on Linux (Mid 2015 MacBook Pro 15" — Iris Pro 5200 + AMD R9 M370X)
 
 **English** · [Русский](README.ru.md) · [中文](README.zh-CN.md) · [Español](README.es.md)
 
-**True zero-reboot live discrete GPU power-cycling (`0W ↔ ON`), clean S3 deep sleep/resume, and PRIME switching on MacBook Pro (Mid 2015 15" Retina, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) under Linux.**
+**True zero-reboot, macOS-style live discrete GPU power-cycling (`0W ↔ ON`), clean S3 deep sleep/resume, and on-demand PRIME switching on MacBook Pro (Retina, 15-inch, Mid 2015, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) under Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu).**
 
-For years, Arch/CachyOS/Linux threads reported that once you ran `echo OFF > /sys/kernel/debug/vgaswitcheroo/switch` on a `MacBookPro11,5`, waking the AMD R9 M370X back up without a reboot was impossible — and even after S3 deep sleep, the discrete GPU would hang on its first 3D frame. This repository documents **all three measured root causes**, ships the **DMI-guarded `apple-gmux` fix** (`+226` lines with DMI quirk table & S3 PCI saved-state restore, patch + DKMS), includes the **`mbp115-ddi4`** black-screen workaround, a **safe universal timing probe** for other MacBook Pros, a **portable live switcher stack + GNOME 50/51 Quick Settings extension**, and an **installable AI-agent skill** so owners of other MacBook Pros can safely test and contribute support.
+For years, Arch/CachyOS/Linux threads reported that once you ran `echo OFF > /sys/kernel/debug/vgaswitcheroo/switch` (or `dgpu-off`) on a `MacBookPro11,5`, waking the AMD R9 M370X back up without a reboot (`0xbb/gpu-switch`) was impossible — and even after S3 deep sleep, the discrete GPU would hang on its first 3D frame. This repository documents **all three measured root causes**, ships the **DMI-guarded `apple-gmux` fix** (`+226` lines with DMI quirk table & S3 PCI saved-state restore, patch + DKMS), includes the **`mbp115-ddi4`** black-screen workaround, a **safe universal timing probe** for other MacBook Pros, a **portable live switcher stack (`gpu-run`, `DRI_PRIME`, compatible alongside `switcheroo-control`) + GNOME 50/51 Quick Settings extension**, and an **installable AI-agent skill** so owners of other MacBook Pros can safely test and contribute support.
 
 > **Important scope note:** This solution keeps the **internal Retina eDP panel on Intel Iris Pro 5200** (`force_igd=1` + `mbp115-ddi4`) and dynamically power-cycles the **AMD R9 M370X** (`OFF ↔ ON` with zero reboot) for `gpu-run`, `DRI_PRIME`, and external displays. It does **not** live-mux the built-in display panel away from `i915` while a Wayland compositor is running.
 
@@ -29,7 +29,7 @@ For years, Arch/CachyOS/Linux threads reported that once you ran `echo OFF > /sy
 
 ## Exact Errors Fixed (Search Index)
 
-If you hit any of these errors in `dmesg` or journal logs on a dual-GPU MacBook Pro (`A1398`, `MacBookPro11,5`, `1002:6821`, `1002:aab0`, `apple-gmux`, `vga_switcheroo`) running Arch Linux, CachyOS, Fedora, Ubuntu, or another distro, you are in the right place:
+If you hit any of these errors in `dmesg` or journal logs on a dual-GPU MacBook Pro (`A1398`, `MacBookPro11,5`, `i7-4870HQ` / `i7-4980HQ`, `1002:6821`, `1002:aab0`, `apple-gmux`, `vga_switcheroo`, `vgaswitcheroo`) running Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu, or another distro, you are in the right place:
 
 - `Unable to change power state from D3cold to D0, device inaccessible`
 - `Unable to change power state from D3hot to D0, device inaccessible`
@@ -59,9 +59,10 @@ If you hit any of these errors in `dmesg` or journal logs on a dual-GPU MacBook 
 
 ## How This Compares to Other 2026 Projects
 
-| Project / Patch Series | Target Hardware | Approach | Key Difference vs `mbp115-live-gpu` |
+| Project / Patch Series | Target Hardware | Approach | Key Difference vs `macbookpro11-5-live-gpu-linux` |
 | --- | --- | --- | --- |
-| **`mbp115-live-gpu`** (this repo) | `MacBookPro11,5` (`Iris Pro 5200` + `R9 M370X`) | `apple-gmux` PCIe wake-wait fix + `mbp115-ddi4` + `gpu-switcher` (GNOME 50/51) | **Zero-reboot `OFF ↔ ON` (`53 ms` PCI ready, `~1.2 s` full `ON`, `~0.7 s` `OFF`)** while keeping the internal panel on `i915` |
+| **`macbookpro11-5-live-gpu-linux`** (this repo) | `MacBookPro11,5` (`Iris Pro 5200` + `R9 M370X`) | `apple-gmux` PCIe wake-wait + S3 PCI restore fix + `mbp115-ddi4` + `gpu-switcher` (GNOME 50/51) | **Zero-reboot `OFF ↔ ON` (`53 ms` PCI ready, `~1.36 s` full `ON`, `~0.76 s` `OFF`) + full S3 sleep/resume in both `Auto/Off` and `AMD/On` modes**, keeping the internal panel on `i915` |
+| [`0xbb/gpu-switch`](https://github.com/0xbb/gpu-switch) | Dual-GPU Intel MacBook Pros (`11,3`, `11,5`, etc.) | Writes `gpu-power-prefs` EFI NVRAM variable | Next-boot only (requires reboot to switch; writes NVRAM) |
 | [`mangelajo/macbook-linux-fixes`](https://github.com/mangelajo/macbook-linux-fixes) | `MacBookPro11,5` (Fedora, KDE Plasma 6) | `gpu-switch` EFI var + `dgpu-off.service` + sleep fixes + KDE tray widget | Next-boot GPU switching only; dGPU stays off until reboot |
 | [`bbatchelder/macbookpro11-5-intel-efi`](https://github.com/bbatchelder/macbookpro11-5-intel-efi) | `MacBookPro11,5` (`8086:0d26`, `gmux 4.0.20`) | EFI helper switching eDP to Intel & setting 4 lanes (`0x81 → 0x91`) pre-Linux | Boot-time EFI handoff only; does not manage runtime dGPU power cycling |
 | [`onuraksoy3/pop-mbp11-3-dgpu`](https://github.com/onuraksoy3/pop-mbp11-3-dgpu) | `MacBookPro11,3` (`NVIDIA GT 750M`, Pop!_OS COSMIC) | `rEFInd` + `gpu-switch` + patched kernel for `nouveau` on-demand wake | Different generation & GPU stack (`NVIDIA`/`nouveau`, not AMD GCN 1.0 `amdgpu`) |
@@ -74,13 +75,13 @@ If you hit any of these errors in `dmesg` or journal logs on a dual-GPU MacBook 
 
 | Model | GPU Pair | gmux Type | Status |
 | --- | --- | --- | --- |
-| **`MacBookPro11,5`** (Mid 2015 15") | Iris Pro 5200 (`8086:0d26`) + R9 M370X (`1002:6821`) | `indexed` v4.0.20 | **Verified working** (`Linux 7.4.0-3-cachyos`, BIOS `489.0.0.0.0`, Mesa `26.3.3`, GNOME `51.2`) |
+| **`MacBookPro11,5`** (Mid 2015 15", `A1398`) | Iris Pro 5200 (`8086:0d26`) + R9 M370X (`1002:6821`) | `indexed` v4.0.20 | **Verified working** on Core `i7-4870HQ` (`Linux 7.4.0-3-cachyos`, BIOS `489.0.0.0.0`, Mesa `26.3.3`, GNOME `51.2`); same GPU/gmux board as the BTO `i7-4980HQ` variant |
 | `MacBookPro10,1` / `11,3` | Intel HD 4000 / Iris Pro + NVIDIA GT 650M / 750M | `indexed` | **Untested** — help wanted (run `probe-gmux-power.sh --report`) |
 | `MacBookPro13,3` / `14,3` | Intel HD 530 / 630 + AMD Radeon Pro 450–560 | `indexed` | **Untested** — help wanted (run `probe-gmux-power.sh --report`) |
 | `MacBookPro15,1+` (T2) | Intel UHD 630 + AMD Radeon Pro | `T2` MMIO | **Out of scope** — see [t2linux](https://github.com/t2linux/linux-t2-patches) |
 | Apple Silicon (`M1`+) | Unified SoC | None | **Not applicable** |
 
-Reference test system stack: i7-4870HQ, 16 GB RAM, `apple_gmux` I/O `0x0700–0x07fe`, fallback kernel `linux-cachyos-lts 6.18.68-1`, `LIBVA_DRIVER_NAME=i965`, cmdline `apple_gmux.force_igd=1 intel_iommu=off amdgpu.dc=0`, initramfs `MODULES=(apple-gmux mbp115_ddi4 i915)` + `softdep i915 pre: apple-gmux mbp115_ddi4`.
+Reference test system stack: **Intel Core i7-4870HQ** *(2.5 GHz standard dual-GPU `MacBookPro11,5`; the 2.8 GHz BTO Core `i7-4980HQ` variant shares the exact same logic board, Iris Pro 5200, R9 M370X, and `gmux` v4.0.20)*, 16 GB RAM, `apple_gmux` I/O `0x0700–0x07fe`, fallback kernel `linux-cachyos-lts 6.18.68-1`, `LIBVA_DRIVER_NAME=i965`, cmdline `apple_gmux.force_igd=1 intel_iommu=off amdgpu.dc=0`, initramfs `MODULES=(apple-gmux mbp115_ddi4 i915)` + `softdep i915 pre: apple-gmux mbp115_ddi4`.
 
 ---
 

@@ -1,6 +1,6 @@
 # AGENTS.md — Instructions for AI Coding Agents
 
-If you are an AI agent helping a user diagnose, install, fix, or port **mbp115-live-gpu** on their MacBook Pro, read [`skills/macbook-gpu-port/SKILL.md`](skills/macbook-gpu-port/SKILL.md) first and follow it strictly.
+If you are an AI agent helping a user diagnose, install, fix, or port **macbookpro11-5-live-gpu-linux** on their MacBook Pro, read [`skills/macbook-gpu-port/SKILL.md`](skills/macbook-gpu-port/SKILL.md) first and follow it strictly.
 
 ## Quick Rules
 - **Safety first:** Never unbind `snd_hda_intel` (`0000:01:00.1` or equivalent) while the dGPU is in `D3cold` / `0xffffffff` — it hangs shutdown/reboot in uninterruptible `D`-sleep.
@@ -13,6 +13,6 @@ If you are an AI agent helping a user diagnose, install, fix, or port **mbp115-l
 ## Validation Commands
 ```bash
 bash -n tools/*.sh gpu-switcher/*.sh gpu-switcher/bin/dgpu gpu-switcher/helper/mbp-gpu-sleep-hook.sh
-python3 -m py_compile gpu-switcher/helper/mbp-gpu-helper gpu-switcher/bin/mbp-gpu-sync gpu-switcher/bin/gpu-run
+PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile gpu-switcher/helper/mbp-gpu-helper gpu-switcher/bin/mbp-gpu-sync gpu-switcher/bin/gpu-run
 bash tools/audit-pii.sh
 ```
