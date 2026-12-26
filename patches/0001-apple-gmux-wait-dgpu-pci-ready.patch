@@ -37,18 +37,18 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  #include <linux/vga_switcheroo.h>
  #include <linux/debugfs.h>
  #include <acpi/video.h>
-@@ -74,6 +75,11 @@
- 	enum vga_switcheroo_client_id switch_state_external;
+@@ -75,6 +76,11 @@
  	enum vga_switcheroo_state power_state;
  	struct completion powerchange_done;
-+
+ 
 +	/* dGPU PCI state cache across S3 suspend/resume */
 +	struct pci_saved_state *dgpu_saved_state;
 +	struct pci_saved_state *aud_saved_state;
 +	bool s3_resumed;
- 
++
  	/* debugfs data */
  	u8 selected_port;
+ 	struct dentry *debug_dentry;
 @@ -507,16 +513,261 @@
   * core voltage, VRAM and PCIe.
   */
@@ -254,7 +254,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
 +				msleep(q->settle_ms);
 +			break;
 +		}
-+		msleep(10);
++		usleep_range(3000, 5000);
 +	}
 +
 +	pr_info("gmux-wait: dGPU PCI %s in %u ms (gpu=0x%08x aud=0x%08x)\n",
@@ -312,16 +312,16 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 1);
  		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 0);
  		pr_debug("Discrete card powered down\n");
-@@ -528,6 +779,9 @@
- 	    !wait_for_completion_interruptible_timeout(&gmux_data->powerchange_done,
+@@ -529,6 +780,9 @@
  						       msecs_to_jiffies(200)))
  		pr_warn("Timeout waiting for gmux switch to complete\n");
-+
+ 
 +	if (state == VGA_SWITCHEROO_ON && wait_q)
 +		gmux_wait_dgpu_pci_ready(gmux_data, wait_q);
- 
++
  	return 0;
  }
+ 
 @@ -765,6 +1019,7 @@
  	struct pnp_dev *pnp = to_pnp_dev(dev);
  	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);

@@ -55,14 +55,80 @@ LOGIN_BUS = "org.freedesktop.login1"
 LOGIN_PATH = "/org/freedesktop/login1"
 LOGIN_IFACE = "org.freedesktop.login1.Manager"
 
+NOTIF_BUS = "org.freedesktop.Notifications"
+NOTIF_PATH = "/org/freedesktop/Notifications"
+NOTIF_IFACE = "org.freedesktop.Notifications"
+
 VALID_MODES = ("auto", "integrated", "discrete")
 NETLINK_KOBJECT_UEVENT = 15
+
+HOTPLUG_PROMPT_TEXT = {
+    "en": {
+        "app": "GPU Switcher",
+        "title": "External Display Detected",
+        "body": "Intel-only mode is active (dGPU off · 0W). External ports require the discrete GPU.",
+        "enable": "Switch to Auto & Enable",
+        "ignore": "Ignore",
+    },
+    "ru": {
+        "app": "GPU Switcher",
+        "title": "Подключён внешний монитор",
+        "body": "Активен режим «Только Intel» (dGPU выкл. · 0 Вт). Внешние порты работают через дискретную видеокарту.",
+        "enable": "Включить (режим Auto)",
+        "ignore": "Игнорировать",
+    },
+    "zh": {
+        "app": "GPU Switcher",
+        "title": "检测到外接显示器",
+        "body": "当前为仅 Intel 模式（独显已断电 · 0W）。外接显示端口需要独立显卡。",
+        "enable": "切换为自动并启用",
+        "ignore": "忽略",
+    },
+    "es": {
+        "app": "GPU Switcher",
+        "title": "Monitor externo detectado",
+        "body": "El modo Solo Intel está activo (dGPU apagada · 0W). Los puertos externos requieren la GPU discreta.",
+        "enable": "Cambiar a Auto y activar",
+        "ignore": "Ignorar",
+    },
+}
 
 DEFAULT_CONFIG = {
     "auto_wake_on_ac_performance": False,
     "dpm_high_on_ac": False,
     "auto_off_idle_sec": 30,
+    "prompt_on_integrated_hotplug": True,
 }
+
+
+def get_ui_lang() -> str:
+    for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
+        val = os.environ.get(var, "").strip()
+        if not val:
+            continue
+        code = val.split(":")[0].split(".")[0].split("_")[0].lower()
+        if code in HOTPLUG_PROMPT_TEXT:
+            return code
+        if code in ("c", "posix", "en"):
+            return "en"
+    return "en"
+
+
+def is_gnome_desktop() -> bool:
+    cur = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    sess = os.environ.get("DESKTOP_SESSION", "").lower()
+    return ("gnome" in cur) or ("gnome" in sess)
+
+
+def gnome_banners_enabled() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["gsettings", "get", "org.gnome.desktop.notifications", "show-banners"],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.5,
+        ).strip().lower()
+        return out != "false"
+    except Exception:
+        return True
 
 
 def read_text(path: Path, default: str = "") -> str:
@@ -302,6 +368,17 @@ class GpuSyncDaemon:
         self.uevent_sock: socket.socket | None = None
         self._last_ac_online: bool = self.get_ac_online()
         self._last_profile: str = self.get_active_profile()
+
+        # Native OS desktop notification prompt for Thunderbolt/HDMI hotplug in Intel-only mode
+        self.session_bus = None
+        self._hotplug_notif_id: int = 0
+        self._hotplug_notif_timer: int = 0
+        self._hotplug_notif_is_preview: bool = False
+        self._hotplug_shown_mono: float = 0.0
+        self._ignored_cable_plugged: bool = False
+        self._last_mode_change_mono: float = time.monotonic()
+        self._hotplug_bounce_until: float = 0.0
+        self._enabling_from_prompt: bool = False
         self.loop = GLib.MainLoop()
 
     def helper_installed(self) -> bool:
@@ -701,6 +778,9 @@ class GpuSyncDaemon:
             if not self.helper_installed():
                 return self.build_and_write_status(extra_error="helper_not_installed")
             self._cancel_pending_off()
+            self._close_hotplug_prompt()
+            self._ignored_cable_plugged = False
+            self._last_mode_change_mono = time.monotonic()
 
             args = ["set-mode", mode] + (["--force"] if force else [])
             if mode == "auto":
@@ -714,7 +794,7 @@ class GpuSyncDaemon:
             ok, data = self.call_helper(args, timeout_s=15)
             st = self.build_and_write_status(data, "" if ok else data.get("error", ""))
             if is_runpm_active() and mode != "discrete":
-                self._schedule_refresh_burst((300, 3600))
+                self._schedule_refresh_burst((300, 2600))
             return st
 
         if cmd == "dgpu-off":
@@ -753,7 +833,15 @@ class GpuSyncDaemon:
                 self.cfg[key] = max(5, min(600, int(val)))
                 self.save_config()
                 return self.build_and_write_status()
+            if key == "prompt_on_integrated_hotplug":
+                self.cfg[key] = bool(val)
+                self.save_config()
+                return self.build_and_write_status()
             return {"error": "unknown_option"}
+
+        if cmd == "test-hotplug-prompt":
+            shown = self._show_hotplug_prompt(force_preview=True)
+            return {"ok": shown, "notif_id": self._hotplug_notif_id, "lang": get_ui_lang()}
 
         if cmd == "job-start":
             pid = int(req.get("pid", 0))
@@ -775,7 +863,7 @@ class GpuSyncDaemon:
             pid = int(req.get("pid", 0))
             self.managed_jobs.pop(pid, None)
             if is_runpm_active():
-                self._schedule_refresh_burst((300, 3600))
+                self._schedule_refresh_burst((300, 2600))
                 return self.build_and_write_status(probe_telemetry=False)
             self.reconcile_auto("job_end")
             return self.last_status
@@ -797,12 +885,202 @@ class GpuSyncDaemon:
                 kv[k] = v
         subsys = kv.get("SUBSYSTEM", "")
         if kv.get("GMUX_EVENT") == "HOTPLUG":
-            self._schedule_refresh_burst((200, 1200, 3800))
+            self._schedule_refresh_burst((200, 1200, 2800))
+            self._maybe_prompt_integrated_hotplug()
         elif kv.get("GMUX_EVENT") == "POWER":
             self._schedule_refresh_burst((50, 350))
         elif subsys == "drm" and (kv.get("HOTPLUG") == "1" or kv.get("ACTION") == "change"):
-            self._schedule_refresh_burst((150, 1000, 3800))
+            self._schedule_refresh_burst((150, 1000, 2800))
         return GLib.SOURCE_CONTINUE
+
+    def _setup_notifications(self) -> None:
+        try:
+            self.session_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self.session_bus.signal_subscribe(
+                NOTIF_BUS, NOTIF_IFACE, "ActionInvoked", NOTIF_PATH, None,
+                Gio.DBusSignalFlags.NONE, self._on_notif_action,
+            )
+            self.session_bus.signal_subscribe(
+                NOTIF_BUS, NOTIF_IFACE, "NotificationClosed", NOTIF_PATH, None,
+                Gio.DBusSignalFlags.NONE, self._on_notif_closed,
+            )
+        except Exception:
+            self.session_bus = None
+
+    def _cancel_hotplug_notif_timer(self) -> None:
+        if self._hotplug_notif_timer:
+            try:
+                GLib.Source.remove(self._hotplug_notif_timer)
+            except Exception:
+                pass
+            self._hotplug_notif_timer = 0
+
+    def _close_hotplug_prompt(self) -> None:
+        self._cancel_hotplug_notif_timer()
+        nid = self._hotplug_notif_id
+        self._hotplug_notif_id = 0
+        self._hotplug_notif_is_preview = False
+        if nid and self.session_bus:
+            try:
+                self.session_bus.call_sync(
+                    NOTIF_BUS, NOTIF_PATH, NOTIF_IFACE, "CloseNotification",
+                    GLib.Variant("(u)", (nid,)), None,
+                    Gio.DBusCallFlags.NONE, 1500, None,
+                )
+            except Exception:
+                pass
+
+    def _maybe_prompt_integrated_hotplug(self) -> None:
+        if not bool(self.cfg.get("prompt_on_integrated_hotplug", True)):
+            return
+        if not self.helper_installed() or self._enabling_from_prompt:
+            return
+        now = time.monotonic()
+        if (now - self._last_mode_change_mono) < 2.5:
+            return
+        if now < self._hotplug_bounce_until:
+            return
+        st = self._read_local_state(read_dpm_sysfs=False)
+        if st.get("mode") != "integrated" or st.get("dgpu_power") != "off":
+            self._ignored_cable_plugged = False
+            return
+
+        # If prompt is already visible and a second HPD pulse arrives >= 1.0s later,
+        # the user just unplugged the cable — auto-dismiss cleanly.
+        if self._hotplug_notif_id != 0:
+            if (now - self._hotplug_shown_mono) >= 1.0:
+                self._close_hotplug_prompt()
+                self._ignored_cable_plugged = False
+                self._hotplug_bounce_until = now + 1.5
+            return
+
+        # If user previously clicked Ignore / dismissed while cable was plugged in,
+        # consume the subsequent unplug HPD pulse silently with no duplicate prompt.
+        if self._ignored_cable_plugged:
+            self._ignored_cable_plugged = False
+            self._hotplug_bounce_until = now + 1.5
+            return
+
+        self._show_hotplug_prompt(force_preview=False)
+
+    def _show_hotplug_prompt(self, force_preview: bool = False) -> bool:
+        if self.session_bus is None:
+            self._setup_notifications()
+        if self.session_bus is None:
+            return False
+
+        self._cancel_hotplug_notif_timer()
+        lang = get_ui_lang()
+        tr = HOTPLUG_PROMPT_TEXT.get(lang, HOTPLUG_PROMPT_TEXT["en"])
+
+        # On GNOME Shell, normal banners vanish in ~4s; urgency=2 (when DND is off)
+        # + our own 12s auto-close keeps the native top-center banner clickable without
+        # sticking forever. On KDE/Hyprland/other DEs, urgency=1 avoids red error styling.
+        if is_gnome_desktop() and gnome_banners_enabled():
+            urgency = 2
+            expire_ms = 12000
+        else:
+            urgency = 1
+            expire_ms = 15000
+
+        hints = {
+            "category": GLib.Variant("s", "device.added"),
+            "urgency": GLib.Variant("y", urgency),
+            "transient": GLib.Variant("b", True),
+        }
+        actions = [
+            "switch_auto", tr["enable"],
+            "ignore", tr["ignore"],
+        ]
+        try:
+            res = self.session_bus.call_sync(
+                NOTIF_BUS, NOTIF_PATH, NOTIF_IFACE, "Notify",
+                GLib.Variant(
+                    "(susssasa{sv}i)",
+                    (
+                        tr["app"],
+                        self._hotplug_notif_id,
+                        "video-display",
+                        tr["title"],
+                        tr["body"],
+                        actions,
+                        hints,
+                        expire_ms,
+                    ),
+                ),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            nid = int(res.unpack()[0])
+            self._hotplug_notif_id = nid
+            self._hotplug_notif_is_preview = force_preview
+            self._hotplug_shown_mono = time.monotonic()
+
+            def _auto_dismiss(expected_id=nid):
+                self._hotplug_notif_timer = 0
+                if self._hotplug_notif_id == expected_id:
+                    was_preview = self._hotplug_notif_is_preview
+                    self._close_hotplug_prompt()
+                    if not was_preview:
+                        self._ignored_cable_plugged = True
+                        self._hotplug_bounce_until = time.monotonic() + 1.0
+                return GLib.SOURCE_REMOVE
+
+            self._hotplug_notif_timer = GLib.timeout_add_seconds(12, _auto_dismiss)
+            return True
+        except Exception:
+            return False
+
+    def _on_notif_action(self, _conn, _sender, _path, _iface, _sig, params) -> None:
+        nid, action_key = params.unpack()
+        if int(nid) != self._hotplug_notif_id:
+            return
+        was_preview = self._hotplug_notif_is_preview
+        self._close_hotplug_prompt()
+        if action_key == "ignore":
+            if not was_preview:
+                self._ignored_cable_plugged = True
+            self._hotplug_bounce_until = time.monotonic() + 1.2
+            return
+        if action_key == "switch_auto":
+            self._ignored_cable_plugged = False
+            self._enable_display_from_prompt()
+
+    def _on_notif_closed(self, _conn, _sender, _path, _iface, _sig, params) -> None:
+        nid, reason = params.unpack()
+        if int(nid) == self._hotplug_notif_id:
+            was_preview = self._hotplug_notif_is_preview
+            self._cancel_hotplug_notif_timer()
+            self._hotplug_notif_id = 0
+            self._hotplug_notif_is_preview = False
+            if not was_preview and int(reason) in (1, 2):
+                self._ignored_cable_plugged = True
+                self._hotplug_bounce_until = time.monotonic() + 1.2
+
+    def _enable_display_from_prompt(self) -> None:
+        if self._enabling_from_prompt or not self.helper_installed():
+            return
+        self._enabling_from_prompt = True
+        self._last_mode_change_mono = time.monotonic()
+
+        def _worker():
+            # Single atomic pkexec call: switches to auto + enables hotplug_wake
+            # + triggers kernel probe_displays (saves ~70 ms vs two sequential forks).
+            ok, data = self.call_helper(["set-mode", "auto", "--probe"], timeout_s=15)
+
+            def _finish():
+                self._enabling_from_prompt = False
+                self._last_mode_change_mono = time.monotonic()
+                err = "" if ok else data.get("error", "")
+                self.build_and_write_status(data, err, probe_telemetry=False)
+                self._schedule_refresh_burst((200, 1200, 2800))
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_socket_accept(self, _source, _cond) -> bool:
         try:
@@ -865,7 +1143,9 @@ class GpuSyncDaemon:
         if signal_name == "PrepareForSleep":
             sleeping = bool(params.get_child_value(0).get_boolean())
             if not sleeping:
-                self._schedule_refresh_burst((300, 3800))
+                self._ignored_cable_plugged = False
+                self._last_mode_change_mono = time.monotonic()
+                self._schedule_refresh_burst((300, 2800))
 
     def _on_helper_state_changed(self, _mon, _file, _other, event) -> None:
         if event in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.CREATED, Gio.FileMonitorEvent.MOVED_IN):
@@ -906,6 +1186,7 @@ class GpuSyncDaemon:
             LOGIN_BUS, LOGIN_IFACE, "PrepareForSleep", LOGIN_PATH, None,
             Gio.DBusSignalFlags.NONE, self._on_sleep_signal,
         )
+        self._setup_notifications()
 
         if HELPER_STATE.parent.exists():
             self.helper_monitor = Gio.File.new_for_path(str(HELPER_STATE)).monitor_file(
@@ -929,7 +1210,7 @@ class GpuSyncDaemon:
                 ok, data = self.call_helper(["session-ready"], timeout_s=10)
                 if ok:
                     self.build_and_write_status(data, probe_telemetry=False)
-            self._schedule_refresh_burst((3800,))
+            self._schedule_refresh_burst((2800,))
 
         def _stop(_sig, _frame):
             self.loop.quit()

@@ -4,8 +4,8 @@
 set -euo pipefail
 
 PKG="apple-gmux-mbp115"
-VER="2.0"
-OLD_VER="1.0"
+VER="2.1"
+OLD_VERS=("2.0" "1.0")
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="${REPO_ROOT}/dkms/${PKG}"
 DST_DIR="/usr/src/${PKG}-${VER}"
@@ -31,11 +31,13 @@ cp -a "${SRC_DIR}/apple-gmux.c" "${SRC_DIR}/Makefile" "${SRC_DIR}/dkms.conf" "${
 chown -R root:root "${DST_DIR}"
 
 echo "==> Building & installing via DKMS (${PKG}/${VER}) for kernel ${KVER}"
-if dkms status "${PKG}/${OLD_VER}" 2>/dev/null | grep -q "${PKG}"; then
-  echo "==> Removing legacy ${PKG}/${OLD_VER} before upgrading to ${VER}"
-  dkms remove "${PKG}/${OLD_VER}" --all || true
-  rm -rf "/usr/src/${PKG}-${OLD_VER}"
-fi
+for old_ver in "${OLD_VERS[@]}"; do
+  if dkms status "${PKG}/${old_ver}" 2>/dev/null | grep -q "${PKG}"; then
+    echo "==> Removing legacy ${PKG}/${old_ver} before upgrading to ${VER}"
+    dkms remove "${PKG}/${old_ver}" --all || true
+    rm -rf "/usr/src/${PKG}-${old_ver}"
+  fi
+done
 if dkms status "${PKG}/${VER}" 2>/dev/null | grep -q "${PKG}"; then
   dkms remove "${PKG}/${VER}" -k "${KVER}" || true
 fi

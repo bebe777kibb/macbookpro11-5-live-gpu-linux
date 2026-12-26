@@ -24,6 +24,7 @@
 #include <linux/kprobes.h>
 #include <linux/workqueue.h>
 #include <linux/dmi.h>
+#include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/vga_switcheroo.h>
 #include <linux/vgaarb.h>
@@ -32,6 +33,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_mode_object.h>
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_probe_helper.h>
@@ -98,6 +100,8 @@ struct apple_gmux_data {
 	struct work_struct hotplug_work;
 	struct work_struct power_uevent_work;
 	atomic_t in_power_switch;
+	atomic_t force_probe;
+	atomic_t hotplug_in_progress;
 	unsigned long last_power_change_jiffies;
 	u8 last_hotplug_status;
 
@@ -120,9 +124,17 @@ static bool hotplug_wake = true;
 module_param(hotplug_wake, bool, 0644);
 MODULE_PARM_DESC(hotplug_wake, "Wake runtime-suspended dGPU automatically on gmux external display hotplug interrupt (default: true)");
 
-static int runpm_autosuspend_ms = 3000;
+static int runpm_autosuspend_ms = 2000;
 module_param(runpm_autosuspend_ms, int, 0644);
-MODULE_PARM_DESC(runpm_autosuspend_ms, "Runtime PM autosuspend delay in ms applied to quirked dGPU on amdgpu load/resume (-1 keeps driver default 5000 ms; default: 3000)");
+MODULE_PARM_DESC(runpm_autosuspend_ms, "Runtime PM autosuspend delay in ms applied to quirked dGPU on amdgpu load/resume (-1 keeps driver default 5000 ms; default: 2000)");
+
+static bool disable_muxed_edp = true;
+module_param(disable_muxed_edp, bool, 0644);
+MODULE_PARM_DESC(disable_muxed_edp, "Disable DRM HPD/connector probing on the quirked dGPU's inactive eDP connector while the internal panel is muxed to iGPU, avoiding ~540 ms panel-power spin-waits per wake (default: true)");
+
+static bool skip_dgpu_codecs = true;
+module_param(skip_dgpu_codecs, bool, 0444);
+MODULE_PARM_DESC(skip_dgpu_codecs, "Skip legacy uvd_v3_1/vce_v1_0 codec IP blocks on quirked MacBook Pro dGPU (iGPU handles VA-API; saves ~660 ms per wake and prevents VCE busy warnings; set 0 to re-enable AMD VA-API; default: true)");
 
 struct apple_gmux_config {
 	u8 (*read8)(struct apple_gmux_data *gmux_data, int port);
@@ -510,6 +522,14 @@ static void gmux_write_switch_state(struct apple_gmux_data *gmux_data)
 		gmux_write8(gmux_data, GMUX_PORT_SWITCH_EXTERNAL, 3);
 }
 
+#if IS_ENABLED(CONFIG_KPROBES) && defined(CONFIG_X86_64)
+static void gmux_schedule_dpms_sanitize(unsigned int delay_ms);
+static void gmux_on_s3_resume(void);
+#else
+static inline void gmux_schedule_dpms_sanitize(unsigned int delay_ms) {}
+static inline void gmux_on_s3_resume(void) {}
+#endif
+
 static int gmux_switchto(enum vga_switcheroo_client_id id)
 {
 	apple_gmux_data->switch_state_ddc = id;
@@ -518,6 +538,7 @@ static int gmux_switchto(enum vga_switcheroo_client_id id)
 		apple_gmux_data->switch_state_external = id;
 
 	gmux_write_switch_state(apple_gmux_data);
+	gmux_schedule_dpms_sanitize(0);
 
 	return 0;
 }
@@ -750,7 +771,7 @@ static void gmux_wait_dgpu_pci_ready(struct apple_gmux_data *gmux_data,
 				msleep(q->settle_ms);
 			break;
 		}
-		msleep(10);
+		usleep_range(3000, 5000);
 	}
 
 	pr_info("gmux-wait: dGPU PCI %s in %u ms (gpu=0x%08x aud=0x%08x)\n",
@@ -783,14 +804,6 @@ static bool gmux_dgpu_is_already_up(struct apple_gmux_data *gmux_data,
 	pci_dev_put(dgpu);
 	return up;
 }
-
-#if IS_ENABLED(CONFIG_KPROBES) && defined(CONFIG_X86_64)
-static void gmux_schedule_dpms_sanitize(unsigned int delay_ms);
-static void gmux_on_s3_resume(void);
-#else
-static inline void gmux_schedule_dpms_sanitize(unsigned int delay_ms) {}
-static inline void gmux_on_s3_resume(void) {}
-#endif
 
 static int gmux_set_discrete_state(struct apple_gmux_data *gmux_data,
 				   enum vga_switcheroo_state state)
@@ -830,7 +843,7 @@ static int gmux_set_discrete_state(struct apple_gmux_data *gmux_data,
 
 	if (state == VGA_SWITCHEROO_ON && wait_q) {
 		gmux_wait_dgpu_pci_ready(gmux_data, wait_q);
-		gmux_schedule_dpms_sanitize(1200);
+		gmux_schedule_dpms_sanitize(300);
 	}
 
 	gmux_data->last_power_change_jiffies = jiffies;
@@ -856,15 +869,38 @@ static int gmux_set_discrete_state(struct apple_gmux_data *gmux_data,
 #endif
 
 static struct pci_device_id gmux_px_pci_id;
+static struct task_struct *gmux_px_probing_task;
 static bool gmux_px_kp_armed;
 static bool gmux_px_applied;
+static bool gmux_ip_kp_armed;
+static bool gmux_skipped_uvd;
+static bool gmux_skipped_vce;
 static bool gmux_autosuspend_tuned;
+static bool gmux_edp_silenced;
+static u8 gmux_saved_edp_polled;
 static bool gmux_disp_krp_armed;
 static bool gmux_disp_ref_held;
 static DEFINE_SPINLOCK(gmux_disp_ref_lock);
 static bool gmux_mod_nb_registered;
 static unsigned long gmux_px_old_flags;
 static unsigned long gmux_px_new_flags;
+
+/*
+ * Binary-stable prefix of drivers/gpu/drm/amd/amdgpu/amdgpu_ip.h's
+ * struct amdgpu_ip_block_version (unchanged across Linux 4.x-7.x).
+ * Always read via copy_from_kernel_nofault() and cross-checked against
+ * both (type, major, minor) and the exact ASCII funcs->name string.
+ */
+struct gmux_amdgpu_ip_ver {
+	u32 type;
+	u32 major;
+	u32 minor;
+	u32 rev;
+	const void *funcs;
+};
+
+#define GMUX_AMD_IP_TYPE_UVD	8U
+#define GMUX_AMD_IP_TYPE_VCE	9U
 
 static void gmux_dpms_sanitize_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(gmux_dpms_sanitize_work, gmux_dpms_sanitize_work_fn);
@@ -905,6 +941,16 @@ static void gmux_dpms_sanitize_work_fn(struct work_struct *work)
 	}
 
 	/*
+	 * Never fight gmux_hotplug_work_fn over ddev->mode_config.mutex while an
+	 * external display hotplug probe is actively running; defer cleanly.
+	 */
+	if (apple_gmux_data && atomic_read(&apple_gmux_data->hotplug_in_progress) > 0) {
+		gmux_schedule_dpms_sanitize(400);
+		pci_dev_put(dgpu);
+		return;
+	}
+
+	/*
 	 * If amdgpu is still inside amdgpu_pmops_runtime_resume() (RPM_RESUMING),
 	 * pm_runtime_get_if_active() would return 0 and silently skip sanitization,
 	 * leaving disconnected connectors at DPMS=On and blocking DynOff forever.
@@ -940,15 +986,60 @@ static void gmux_dpms_sanitize_work_fn(struct work_struct *work)
 	 * dpms == DRM_MODE_DPMS_ON (even when disconnected with no encoder).
 	 * Flip idle disconnected connectors to DRM_MODE_DPMS_OFF so runtime PM
 	 * can enter DynOff (0W).
+	 *
+	 * Also, while the internal Retina eDP panel is muxed to the iGPU
+	 * (switch_state_display == VGA_SWITCHEROO_IGD), probing card2's inactive
+	 * eDP connector spins in amdgpu_atombios_encoder_set_edp_panel_power()
+	 * (300 ms mdelay(1) loop) + DPCD AUX timeouts (~540 ms wasted on EVERY
+	 * runtime resume, hotplug probe, and compositor GETCONNECTOR). Setting
+	 * polled=0 and force=DRM_FORCE_OFF on that muxed-away eDP connector
+	 * eliminates the spin-wait while automatically restoring if switched to DIS.
 	 */
 	ddev = pci_get_drvdata(dgpu);
 	if (ddev && ddev->dev == &dgpu->dev && !drm_drv_uses_atomic_modeset(ddev)) {
+		bool want_edp_silent = disable_muxed_edp && apple_gmux_data &&
+			apple_gmux_data->switch_state_display == VGA_SWITCHEROO_IGD;
+
 		mutex_lock(&ddev->mode_config.mutex);
 		drm_modeset_lock(&ddev->mode_config.connection_mutex, NULL);
 		drm_connector_list_iter_begin(ddev, &iter);
 		drm_for_each_connector_iter(conn, &iter) {
+			bool conn_active = conn->encoder &&
+				conn->encoder->crtc &&
+				conn->encoder->crtc->enabled;
+
+			if (conn->connector_type == DRM_MODE_CONNECTOR_eDP) {
+				if (want_edp_silent && !conn_active) {
+					if (!gmux_edp_silenced)
+						gmux_saved_edp_polled = conn->polled;
+					if (conn->polled != 0 ||
+					    conn->force != DRM_FORCE_OFF) {
+						conn->polled = 0;
+						conn->force = DRM_FORCE_OFF;
+						conn->status = connector_status_disconnected;
+						gmux_edp_silenced = true;
+						pr_info("gmux-runpm: disabled HPD probing on muxed-away dGPU connector %s\n",
+							conn->name);
+					}
+				} else if (!want_edp_silent && gmux_edp_silenced) {
+					conn->polled = gmux_saved_edp_polled;
+					conn->force = DRM_FORCE_UNSPECIFIED;
+					gmux_edp_silenced = false;
+					pr_info("gmux-runpm: restored HPD probing on dGPU connector %s\n",
+						conn->name);
+				}
+			}
+
+			/*
+			 * Under legacy non-atomic KMS (amdgpu.dc=0), rapid cable
+			 * moves between Thunderbolt ports (DP-3 <-> DP-4) can leave
+			 * a disconnected connector with a stale conn->encoder whose
+			 * CRTC is already NULL/disabled while conn->dpms stays On,
+			 * pinning amdgpu_runtime_idle_check_display() in -EBUSY.
+			 * Check active CRTC (!conn_active) instead of !conn->encoder.
+			 */
 			if (conn->status != connector_status_connected &&
-			    !conn->encoder &&
+			    !conn_active &&
 			    conn->dpms == DRM_MODE_DPMS_ON) {
 				conn->dpms = DRM_MODE_DPMS_OFF;
 				if (ddev->mode_config.dpms_property)
@@ -984,13 +1075,17 @@ static int gmux_amdgpu_probe_pre(struct kprobe *p, struct pt_regs *regs)
 	struct pci_dev *pdev = (struct pci_dev *)regs->di;
 	const struct pci_device_id *ent = (const struct pci_device_id *)regs->si;
 
-	if (!q || !pdev || !ent || !pdev->bus)
-		return 0;
-	if (pdev->bus->number != q->bus ||
+	if (!q || !pdev || !ent || !pdev->bus ||
+	    pdev->bus->number != q->bus ||
 	    pdev->devfn != PCI_DEVFN(q->slot, q->fn) ||
-	    (q->vendor && pdev->vendor != q->vendor))
+	    (q->vendor && pdev->vendor != q->vendor)) {
+		WRITE_ONCE(gmux_px_probing_task, NULL);
 		return 0;
-	if (ent->driver_data & GMUX_AMD_IS_PX_FLAG)
+	}
+
+	WRITE_ONCE(gmux_px_probing_task, current);
+
+	if (!runpm_px || (ent->driver_data & GMUX_AMD_IS_PX_FLAG))
 		return 0;
 
 	gmux_px_pci_id = *ent;
@@ -999,6 +1094,52 @@ static int gmux_amdgpu_probe_pre(struct kprobe *p, struct pt_regs *regs)
 	gmux_px_new_flags = gmux_px_pci_id.driver_data;
 	regs->si = (unsigned long)&gmux_px_pci_id;
 	gmux_px_applied = true;
+	return 0;
+}
+
+/*
+ * Skip legacy uvd_v3_1 and vce_v1_0 codec IP blocks on the quirked MacBookPro11,5
+ * dGPU ONLY during its own amdgpu_pci_probe(). Passing NULL to
+ * amdgpu_device_ip_block_add() causes an immediate -EINVAL no-op (ignored by
+ * si_set_ip_blocks(), matching upstream CHIP_HAINAN which ships without UVD/VCE).
+ *
+ * Triple-guarded: DMI quirk + exact PCI device task + copy_from_kernel_nofault()
+ * verification of BOTH (type, major, minor) and exact ASCII funcs->name.
+ * Never affects eGPUs or other GPUs, never taints the kernel, and degrades
+ * gracefully to loading UVD/VCE normally if any future kernel changes layout.
+ */
+static int gmux_amdgpu_ip_add_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct gmux_amdgpu_ip_ver ver;
+	const void *ver_ptr = (const void *)regs->si;
+	const char *name_ptr = NULL;
+	char name[16] = {};
+
+	if (!skip_dgpu_codecs || !ver_ptr)
+		return 0;
+	if (current != READ_ONCE(gmux_px_probing_task))
+		return 0;
+	if (copy_from_kernel_nofault(&ver, ver_ptr, sizeof(ver)))
+		return 0;
+
+	if (!((ver.type == GMUX_AMD_IP_TYPE_UVD && ver.major == 3 && ver.minor == 1) ||
+	      (ver.type == GMUX_AMD_IP_TYPE_VCE && ver.major == 1 && ver.minor == 0)))
+		return 0;
+	if (!ver.funcs)
+		return 0;
+	if (copy_from_kernel_nofault(&name_ptr, ver.funcs, sizeof(name_ptr)) || !name_ptr)
+		return 0;
+	if (copy_from_kernel_nofault(name, name_ptr, sizeof(name) - 1))
+		return 0;
+	name[sizeof(name) - 1] = '\0';
+
+	if (ver.type == GMUX_AMD_IP_TYPE_UVD && strcmp(name, "uvd_v3_1") == 0) {
+		regs->si = 0;
+		gmux_skipped_uvd = true;
+	} else if (ver.type == GMUX_AMD_IP_TYPE_VCE && strcmp(name, "vce_v1_0") == 0) {
+		regs->si = 0;
+		gmux_skipped_vce = true;
+	}
 	return 0;
 }
 
@@ -1073,16 +1214,23 @@ static int gmux_disp_set_config_ret(struct kretprobe_instance *ri,
 			return 0;
 		}
 		spin_unlock_irqrestore(&gmux_disp_ref_lock, flags);
-		gmux_schedule_dpms_sanitize(100);
+		gmux_schedule_dpms_sanitize(150);
 		return 0;
 	}
 	spin_unlock_irqrestore(&gmux_disp_ref_lock, flags);
+	if (!active)
+		gmux_schedule_dpms_sanitize(150);
 	return 0;
 }
 
 static struct kprobe gmux_amdgpu_kp = {
 	.symbol_name = "amdgpu_pci_probe",
 	.pre_handler = gmux_amdgpu_probe_pre,
+};
+
+static struct kprobe gmux_amdgpu_ip_kp = {
+	.symbol_name = "amdgpu_device_ip_block_add",
+	.pre_handler = gmux_amdgpu_ip_add_pre,
 };
 
 static struct kretprobe gmux_disp_krp = {
@@ -1115,6 +1263,29 @@ static void gmux_amdgpu_kp_disarm(void)
 		return;
 	unregister_kprobe(&gmux_amdgpu_kp);
 	gmux_px_kp_armed = false;
+}
+
+static void gmux_amdgpu_ip_kp_arm(void)
+{
+	int ret;
+
+	if (!skip_dgpu_codecs || gmux_ip_kp_armed)
+		return;
+	gmux_amdgpu_ip_kp.addr = NULL;
+	ret = register_kprobe(&gmux_amdgpu_ip_kp);
+	if (!ret) {
+		gmux_ip_kp_armed = true;
+	} else {
+		pr_warn("gmux-runpm: failed to arm amdgpu_device_ip_block_add kprobe (%d)\n", ret);
+	}
+}
+
+static void gmux_amdgpu_ip_kp_disarm(void)
+{
+	if (!gmux_ip_kp_armed)
+		return;
+	unregister_kprobe(&gmux_amdgpu_ip_kp);
+	gmux_ip_kp_armed = false;
 }
 
 static void gmux_disp_krp_arm(void)
@@ -1156,20 +1327,38 @@ static int gmux_amdgpu_mod_notify(struct notifier_block *nb,
 
 	if (action == MODULE_STATE_COMING) {
 		gmux_px_applied = false;
+		gmux_skipped_uvd = false;
+		gmux_skipped_vce = false;
 		gmux_autosuspend_tuned = false;
+		gmux_edp_silenced = false;
+		WRITE_ONCE(gmux_px_probing_task, NULL);
 		gmux_amdgpu_kp_arm();
-		gmux_disp_krp_arm();
+		gmux_amdgpu_ip_kp_arm();
+		if (runpm_px)
+			gmux_disp_krp_arm();
 	} else if (action == MODULE_STATE_LIVE) {
+		WRITE_ONCE(gmux_px_probing_task, NULL);
+		gmux_amdgpu_ip_kp_disarm();
+		if (gmux_skipped_uvd || gmux_skipped_vce)
+			pr_info("gmux-runpm: skipped legacy dGPU codec IP blocks (%s%s%s; override: apple_gmux.skip_dgpu_codecs=0)\n",
+				gmux_skipped_uvd ? "uvd_v3_1" : "",
+				(gmux_skipped_uvd && gmux_skipped_vce) ? "+" : "",
+				gmux_skipped_vce ? "vce_v1_0" : "");
 		if (gmux_px_applied) {
 			pr_info("gmux-runpm: enabled AMD_IS_PX runtime PM (DynOff/DynPwr), flags 0x%lx -> 0x%lx\n",
 				gmux_px_old_flags, gmux_px_new_flags);
 			gmux_amdgpu_kp_disarm();
 			gmux_schedule_dpms_sanitize(300);
 		} else {
+			if (!runpm_px)
+				gmux_amdgpu_kp_disarm();
 			gmux_disp_krp_disarm();
 		}
 	} else if (action == MODULE_STATE_GOING) {
+		WRITE_ONCE(gmux_px_probing_task, NULL);
 		cancel_delayed_work_sync(&gmux_dpms_sanitize_work);
+		gmux_edp_silenced = false;
+		gmux_amdgpu_ip_kp_disarm();
 		gmux_amdgpu_kp_disarm();
 		gmux_disp_krp_disarm();
 	}
@@ -1184,7 +1373,7 @@ static struct notifier_block gmux_amdgpu_mod_nb = {
 
 static void gmux_runpm_hook_init(void)
 {
-	if (!runpm_px || !gmux_get_dgpu_wait_quirk())
+	if ((!runpm_px && !skip_dgpu_codecs) || !gmux_get_dgpu_wait_quirk())
 		return;
 	if (!register_module_notifier(&gmux_amdgpu_mod_nb))
 		gmux_mod_nb_registered = true;
@@ -1196,7 +1385,9 @@ static void gmux_runpm_hook_fini(void)
 		unregister_module_notifier(&gmux_amdgpu_mod_nb);
 		gmux_mod_nb_registered = false;
 	}
+	WRITE_ONCE(gmux_px_probing_task, NULL);
 	cancel_delayed_work_sync(&gmux_dpms_sanitize_work);
+	gmux_amdgpu_ip_kp_disarm();
 	gmux_amdgpu_kp_disarm();
 	gmux_disp_krp_disarm();
 }
@@ -1260,6 +1451,7 @@ static void gmux_hotplug_work_fn(struct work_struct *work)
 	struct apple_gmux_data *gmux_data =
 		container_of(work, struct apple_gmux_data, hotplug_work);
 	const struct gmux_dgpu_wait_quirk *q = gmux_get_dgpu_wait_quirk();
+	bool forced = atomic_xchg(&gmux_data->force_probe, 0) != 0;
 	u8 st = gmux_data->last_hotplug_status;
 	char status_env[32];
 	char *envp[] = {
@@ -1275,14 +1467,14 @@ static void gmux_hotplug_work_fn(struct work_struct *work)
 	int ret;
 
 	snprintf(status_env, sizeof(status_env), "GMUX_INT_STATUS=0x%02x", st);
-	if (gmux_data->pnp)
+	if (!forced && gmux_data->pnp)
 		kobject_uevent_env(&gmux_data->pnp->dev.kobj, KOBJ_CHANGE, envp);
 
-	if (!hotplug_wake || !q)
+	if ((!forced && !hotplug_wake) || !q)
 		return;
 
 	/* Ignore spurious HPD pulses emitted during our own power transitions */
-	if (gmux_data->last_power_change_jiffies &&
+	if (!forced && gmux_data->last_power_change_jiffies &&
 	    time_before(jiffies, gmux_data->last_power_change_jiffies + msecs_to_jiffies(800))) {
 		pr_debug("gmux-hotplug: ignoring HPD bounce right after power transition (status=0x%02x)\n", st);
 		return;
@@ -1298,14 +1490,17 @@ static void gmux_hotplug_work_fn(struct work_struct *work)
 	}
 
 	was_suspended = pm_runtime_suspended(&dgpu->dev);
-	pr_info("gmux-hotplug: external HPD (status=0x%02x, %s), probing %s via runtime PM\n",
+	pr_info("gmux-hotplug: %s (status=0x%02x, %s), probing %s via runtime PM\n",
+		forced ? "manual probe" : "external HPD",
 		st, was_suspended ? "suspended->wake" : "active", pci_name(dgpu));
 
+	atomic_inc(&gmux_data->hotplug_in_progress);
 	ret = pm_runtime_get_sync(&dgpu->dev);
 	if (ret < 0) {
 		pr_warn("gmux-hotplug: pm_runtime_get_sync(%s) failed: %d\n",
 			pci_name(dgpu), ret);
 		pm_runtime_put_noidle(&dgpu->dev);
+		atomic_dec(&gmux_data->hotplug_in_progress);
 		pci_dev_put(dgpu);
 		return;
 	}
@@ -1319,30 +1514,41 @@ static void gmux_hotplug_work_fn(struct work_struct *work)
 				 * drm_helper_hpd_irq_event() and emitted HOTPLUG=1.
 				 * If an external display is already detected, skip extra
 				 * sleeps/probes so the compositor gets mode_config.mutex
-				 * immediately (~1.6s faster picture!).
+				 * immediately. Otherwise probe immediately (0 ms delay)
+				 * with progressive retries for slower Thunderbolt docks.
 				 */
 				ext_now = gmux_dgpu_has_ext_connected(ddev);
 				if (!ext_now) {
-					msleep(150);
 					changed = drm_helper_hpd_irq_event(ddev);
 					ext_now = gmux_dgpu_has_ext_connected(ddev);
+					if (!changed && !ext_now) {
+						msleep(200);
+						changed = drm_helper_hpd_irq_event(ddev);
+						ext_now = gmux_dgpu_has_ext_connected(ddev);
+					}
 					if (!changed && !ext_now) {
 						msleep(350);
 						changed = drm_helper_hpd_irq_event(ddev);
 						ext_now = gmux_dgpu_has_ext_connected(ddev);
 					}
 				}
+				if (!changed && ext_now && !gmux_dgpu_has_crtc_enabled(ddev)) {
+					drm_kms_helper_hotplug_event(ddev);
+					changed = true;
+					pr_info("gmux-hotplug: forced HOTPLUG uevent to light up display (ext=%d)\n",
+						ext_now);
+				}
 			} else {
 				/* Already active (unplug or 2nd display): probe quickly */
-				msleep(50);
+				msleep(30);
 				changed = drm_helper_hpd_irq_event(ddev);
 				ext_now = gmux_dgpu_has_ext_connected(ddev);
 				if (!changed && ext_now) {
-					msleep(200);
+					msleep(150);
 					changed = drm_helper_hpd_irq_event(ddev);
 					ext_now = gmux_dgpu_has_ext_connected(ddev);
 					if (!changed && ext_now) {
-						msleep(450);
+						msleep(350);
 						changed = drm_helper_hpd_irq_event(ddev);
 						ext_now = gmux_dgpu_has_ext_connected(ddev);
 					}
@@ -1367,11 +1573,38 @@ static void gmux_hotplug_work_fn(struct work_struct *work)
 		}
 	}
 
+	atomic_dec(&gmux_data->hotplug_in_progress);
+	if (!ext_now)
+		gmux_schedule_dpms_sanitize(400);
 	if (was_suspended || ext_now)
 		pm_runtime_mark_last_busy(&dgpu->dev);
 	pm_runtime_put_autosuspend(&dgpu->dev);
 	pci_dev_put(dgpu);
 }
+
+static int gmux_probe_displays_set(const char *val, const struct kernel_param *kp)
+{
+	bool trigger = false;
+	int ret;
+
+	ret = kstrtobool(val, &trigger);
+	if (ret)
+		return ret;
+	if (!trigger || !apple_gmux_data || !gmux_get_dgpu_wait_quirk())
+		return 0;
+
+	apple_gmux_data->last_hotplug_status = GMUX_INTERRUPT_STATUS_HOTPLUG;
+	atomic_set(&apple_gmux_data->force_probe, 1);
+	schedule_work(&apple_gmux_data->hotplug_work);
+	return 0;
+}
+
+static const struct kernel_param_ops gmux_probe_displays_ops = {
+	.set = gmux_probe_displays_set,
+};
+
+module_param_cb(probe_displays, &gmux_probe_displays_ops, NULL, 0200);
+MODULE_PARM_DESC(probe_displays, "Write 1 to wake quirked dGPU and run a kernel DRM hotplug probe for external displays");
 
 static int gmux_set_power_state(enum vga_switcheroo_client_id id,
 				enum vga_switcheroo_state state)

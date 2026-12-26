@@ -4,13 +4,20 @@
 
 **在 Linux（Arch Linux、CachyOS、Omarchy、Fedora、Ubuntu）下为 MacBook Pro（2015 年中 15 英寸 Retina，`A1398`，`MacBookPro11,5`：Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT）实现类似 macOS 的免重启混合双显卡切换（`D3cold 0W ↔ 活跃 D0`）、Thunderbolt 2 / MiniDP / HDMI 外接显示器插拔自动唤醒、完整 S3 深度休眠以及 Apple SMC `BD_PROCHOT` 降频温控修复。**
 
-### `v2.0.0` 核心升级
-- **原生内核 `AMDGPU_RUNPM_PX`（`D3cold 0W`，`DynOff ↔ DynPwr`），无需重编译 `amdgpu.ko`：** GNOME/Mutter 可全程保持 `/dev/dri/card*` 打开，同时 AMD 独显空闲自动进入 `0W` 深度断电（`D3cold`）。
-- **Thunderbolt 2 / MiniDP / HDMI 热插拔自动唤醒（`hotplug_wake=1`）：** 独显处于 `0W` 休眠时插入显示器 → `gmux` 硬件 HPD 中断自动唤醒 AMD（`53 ms` PCIe 就绪，约 **`1.5–2 s`** 点亮 `2560×1440 @ 164.96 Hz`）→ 拔出后约 **`4–5 s`** 干净回到 `D3cold`（`0W`），无反复唤醒抖动。
-- **零 `pkexec` 的 `gpu-run` 渲染卸载（冷唤醒仅 `1.19 s`）：** 打开独显渲染节点即通过内核 runtime PM 自动唤醒，退出后自动回到 `0W`。
-- **启动/GDM 登录宽限机制（`mbp-gpu-helper` v4 + `mbp-gpu-sync`）：** 彻底消除 `10.3 s` `plymouth-quit-wait` 卡顿与 `gnome-shell` 登录时的 `Failed to open gpu '/dev/dri/card2': Invalid argument` 竞态。
-- **绕过上游 Linux 6.7–7.4+ `amdgpu.dc=0` 的两个 runtime PM 缺陷：** 自适应 `kretprobe` 修复 `amdgpu_display_crtc_set_config()` 的 `pm_runtime` 引用计数泄漏（未来上游修复后自动变为无操作）+ `gmux_dpms_sanitize_work_fn` 修复未连接端口默认 `DPMS=On` 导致的 `-EBUSY`。
-- **可选 GPU + VRM + CPU 智能风扇守护进程（`--with-fan-ctl` → `mbp-fan-ctl`）：** 解决仅监控 CPU 的 `mbpfan` 在 AMD 工作时触发 Apple SMC `BD_PROCHOT`（CPU 锁死 `800 MHz`、核显锁死 `200 MHz`）的问题；仅读取 `coretemp` 与 `applesmc`（**零唤醒** `D3cold` 独显）。
+### `v2.1.0` 核心升级
+- **Thunderbolt 2 / MiniDP 唤醒进入 1 秒内（`0.92 s` 从 `0W` `D3cold` 唤醒）且 `amdgpu` 启动提速 6.2×（`0.19 s`）：**
+  - **修复未使用的 `card2-eDP-2` 540 ms 忙等待（`disable_muxed_edp=1`）：** 当内置 Retina 屏由 Intel 驱动时，对独显空闲 `eDP-2` 设置 `polled=0` 与 `DRM_FORCE_OFF`（切回 AMD 时自动恢复），彻底消除每次唤醒与合成器探测中 `300 ms` `mdelay(1)` + `~240 ms` AUX 超时。
+  - **安全跳过老旧 `UVD`/`VCE` 编解码块（`skip_dgpu_codecs=1`，零内核污染、无需改 GRUB）：** 仅在加载 `amdgpu` 期间生效的 `kprobe`（加载完成立即卸载，DMI + 精确独显任务 + `copy_from_kernel_nofault()` 双重校验版本号与 `"uvd_v3_1"`/`"vce_v1_0"`），视频硬解交由 Intel `i965`，每次唤醒再省 `~660 ms` 并彻底消除 `VCE busy` 警告（可通过 `apple_gmux.skip_dgpu_codecs=0` 随时恢复）。
+  - **零互斥锁冲突 + `2000 ms` 自动休眠：** 移除无效 `150 ms` 等待，避免 `gmux_dpms_sanitize` 与 `gmux_hotplug_work_fn` 争抢 `mode_config.mutex`，PCIe 就绪缩短至 `46–51 ms`，休眠延迟调优至 `2000 ms`。
+- **仅 Intel 模式外接显示器原生系统通知（`mbp-gpu-sync` + `probe_displays`）：** 处于 **仅 Intel（`0W`）** 模式插入外接屏时弹出适配桌面风格的原生通知（自动匹配 **中/英/俄/西** 四语），支持一键 **`切换为自动并启用`**（单次原子 `pkexec` → **`0.98 s`** 点亮显示器）或 **`忽略`**（插拔状态机避免拔线重复弹窗，拔出即自动关闭）。
+- **修复快速换插 `DP-3 ↔ DP-4` 导致僵尸端口卡在 `dpms=On`：** `gmux_dpms_sanitize_work_fn` 改为检查活跃 CRTC，保证随时干净返回 `D3cold`（`0W`）。
+
+<details>
+<summary>此前 <code>v2.0.0</code> 基础特性</summary>
+
+- 原生内核 `AMDGPU_RUNPM_PX`（`D3cold 0W`）无需重编译 `amdgpu.ko`、硬件 HPD 自动唤醒、`gpu-run` 零 `pkexec` 卸载、GDM 启动宽限、自适应 `amdgpu_display_crtc_set_config()` 泄漏修复，以及 GPU + VRM + CPU 智能风扇 `mbp-fan-ctl`（修复 Apple SMC `BD_PROCHOT`）。
+
+</details>
 
 > **范围说明：** 内置 Retina eDP 屏幕保持由 **Intel Iris Pro 5200** 驱动（`force_igd=1` + `mbp115-ddi4`），**AMD R9 M370X** 在空闲时处于 `D3cold`（`0W`），插拔外接显示器或运行 `gpu-run` / `DRI_PRIME` 时无需重启即时唤醒。
 >
@@ -18,18 +25,27 @@
 
 ---
 
-## 实测结果（`MacBookPro11,5`，`v2.0.0`）
+## 实测结果（`MacBookPro11,5`，`v2.1.0`）
 
-| 指标 | 修复前（原版 `apple-gmux` + `mbpfan`） | 修复后（`v2.0.0`：`apple-gmux-mbp115` + `mbp-fan-ctl`） |
+### 提速对比（`v2.0.0 → v2.1.0`，`journalctl -o short-precise` 实测）
+
+| 场景 | `v2.0.0` | `v2.1.0` | 提升 |
+| --- | --- | --- | --- |
+| 启动时 `amdgpu` 初始化 | `1.18 s` | **`0.19 s`** | **提速 6.2×** |
+| 从 `0W` 插入 Thunderbolt 2 / MiniDP（`Auto` → Mutter GBM） | 约 `3.0 s` | **`0.92 s`**（内核 HPD `0.77 s`） | **提速 3×** |
+| 仅 Intel 通知点击 **`切换为自动并启用`** → Mutter GBM | `3.21 s`（两次 `pkexec`） | **`0.98 s`**（一键，单次 `pkexec`） | **提速 3.3×** |
+| 内核拔线检测（`gmux-hotplug`） | `589 ms` | **`31–75 ms`** | **提速 8–19×** |
+| 关闭 CRTC / `gpu-run` 后返回 `D3cold`（`0W`） | 约 `3.6–5.0 s` | **`2.0–2.6 s`** | **提速 ~1.5–2×** |
+| `gpu-run glxinfo -B` 冷唤醒（从 `0W`，零 `pkexec`） | `1.19–1.34 s` | **`0.87 s`**（PCI 就绪 `46–51 ms`） | **提速 ~1.4–1.5×** |
+| 快速换插 `DP-3 ↔ DP-4` 后回到 `0W` | 可能卡在 `D0`（`dpms=On`） | **`2.63 s` 回到 `D3cold`（`0W`）** | **已修复** |
+| 唤醒时 `VCE busy` 警告 | 存在 | **0**（恢复：`skip_dgpu_codecs=0`） | **已消除** |
+| 整夜 S3 深度休眠（实测 `6.5 h`） | 0 错误 | **耗电 `−0.47%`（`~0.07%/h`），0 误唤醒** | **已验证** |
+
+| 综合对比 | 修复前（原版 `apple-gmux` + `mbpfan`） | 修复后（`v2.1.0`：`apple-gmux-mbp115` + `mbp-fan-ctl`） |
 | --- | --- | --- |
-| PCIe Gen 3 x8 硬件就绪（`01:00.0` + `01:00.1`） | 竞态（GPE ~6 ms 即返回） | **`53–54 ms`**（`gpu=0x68211002 aud=0xaab01002`） |
+| PCIe Gen 3 x8 硬件就绪（`01:00.0` + `01:00.1`） | 竞态（GPE ~6 ms 即返回） | **`46–51 ms`**（`gpu=0x68211002 aud=0xaab01002`） |
 | GNOME 51 Wayland 持有 `card2` 时的独显空闲状态 | 停留在 `D0`（~8–12W）或 `OFF` 导致外接屏失效 | **`D3cold`（`0W`，`DynOff`）** — 实测 `5004/5000 ms` 零唤醒 |
-| 从 `0W` 插入 Thunderbolt 2 / MiniDP 显示器 | 黑屏 / 无法自动唤醒 | 约 **`1.5–2 s`** 自动唤醒 → `2560×1440 @ 164.96 Hz`（DP 1.2） |
-| 拔出显示器 → 返回 `0W` | 卡在 `D0`（引用计数泄漏 / `DPMS=On`） | 约 **`4–5 s`** 干净返回 `D3cold`（`0W`），零抖动 |
-| `gpu-run glxinfo -B`（从冷态 `0W`，零 `pkexec`） | `atombios` 超时 / `Cannot create addrlib` | **`1.19 s`** → `R9 M370X (2048MB, OpenGL 4.6 ACO)` → `5.0 s` 回 `0W` |
-| 启动与 GDM 登录（`plymouth-quit-wait` + `card2`） | `10.3 s` 卡顿 + `card2: InvalidArgs` | 总启动 **`10.07 s`**（Plymouth `3.26 s`），**0 次 `InvalidArgs`** |
 | AMD 独显运行时的 CPU 睿频 | 被锁死 **`800 MHz`**（SMC `BD_PROCHOT`，iGPU `200 MHz`） | **`3700 MHz`** 满频（`PROCHOT_NOW=0`），Intel 空闲静音 `2160/2000 RPM` |
-| S3 深度休眠/唤醒（`Auto/Off`、`AMD/On` 与合盖） | `CORBRP=65535`、`ring gfx -110`、合盖发热 | **0 错误**、低温 S3（禁用 `PEG1`/`PEG0` 唤醒） |
 
 ---
 
@@ -63,7 +79,7 @@ sudo bash tools/probe-gmux-power.sh --report --power-off-after
 # 2. 若 Intel 启动黑屏 (MODE_CLOCK_HIGH)，安装 mbp115-ddi4
 sudo bash tools/install-ddi4-dkms.sh
 
-# 3. 安装 apple-gmux-mbp115 DKMS v2.0（会自动替换旧版 v1.0；请先保留备用内核）
+# 3. 安装 apple-gmux-mbp115 DKMS v2.1（会自动替换旧版 v2.0/v1.0；请先保留备用内核）
 sudo bash tools/install-gmux-dkms.sh
 
 # 4. 安装热切换守护进程、S3 休眠钩子、智能温控风扇与 GNOME 50/51 扩展

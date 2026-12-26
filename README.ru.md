@@ -4,13 +4,21 @@
 
 **Полноценное гибридное переключение видеокарт как в macOS без перезагрузки (`D3cold 0W ↔ активный D0`), автоматическое пробуждение дискретной видеокарты при подключении монитора по Thunderbolt 2 / MiniDP / HDMI, чистый глубокий сон S3 и исправление троттлинга SMC `BD_PROCHOT` на MacBook Pro (Retina, 15-inch, Mid 2015, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) под Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu).**
 
-### Что нового в `v2.0.0`
-- **Нативный `AMDGPU_RUNPM_PX` (`D3cold 0W`, `DynOff ↔ DynPwr`) без пересборки `amdgpu.ko`:** GNOME/Mutter держит `/dev/dri/card*` постоянно открытым, пока AMD реально спит с потреблением `0W` (`D3cold`).
-- **Автопробуждение по Thunderbolt 2 / MiniDP / HDMI (`hotplug_wake=1`):** воткнули кабель в спящую (`0W`) карту → аппаратное прерывание HPD от `gmux` само будит AMD (`53 мс` PCIe ready, `~1.5–2 с` до картинки `2560×1440 @ 164.96 Гц`) → вытащили кабель → чистый возврат в `D3cold` (`0W`) за `~4–5 с` без отскоков.
-- **`gpu-run` без `pkexec` (`~1.19 с` из холодного `0W`):** открытие render-узла само будит AMD через kernel runtime PM и усыпляет обратно в `0W` после завершения программы.
-- **GDM/boot grace (`mbp-gpu-helper` v4 + `mbp-gpu-sync`):** полностью убирает 10-секундную задержку `plymouth-quit-wait` и гонку `gnome-shell` `Failed to open gpu '/dev/dri/card2': Invalid argument` при входе в систему.
-- **Обход двух багов апстримного `amdgpu.dc=0` (Linux 6.7–7.4+):** самоадаптирующийся `kretprobe` чинит утечку счётчика `pm_runtime` в `amdgpu_display_crtc_set_config()` (сам становится no-op на будущих исправленных ядрах) + `gmux_dpms_sanitize_work_fn` переводит пустые порты в `DPMS=Off` (убирая `-EBUSY`).
-- **Опциональный контроллер кулеров GPU + VRM + CPU (`--with-fan-ctl` → `mbp-fan-ctl`):** убирает жёсткий троттлинг Apple SMC `BD_PROCHOT` (`800 МГц` CPU / `200 МГц` iGPU), который вызывал `mbpfan` (смотревший только на CPU). Читает **только** `coretemp` + `applesmc` (**0 пробуждений** спящей в `D3cold` AMD).
+### Что нового в `v2.1.0`
+- **Пробуждение Thunderbolt 2 / MiniDP быстрее 1 секунды (`0.92 с` из `0W` `D3cold`) и в 6.2× более быстрый старт `amdgpu` (`0.19 с`):**
+  - **Убран скрытый 540-мс простой на `card2-eDP-2` (`disable_muxed_edp=1`):** пока внутренний Retina-экран работает на Intel (`force_igd=1`), пустой `eDP-2` на AMD переводится в `polled=0` + `DRM_FORCE_OFF` (и автоматически восстанавливается при переключении экрана на AMD). Это убирает цикл `for (i=0; i<300; i++) mdelay(1)` в `amdgpu_atombios_encoder_set_edp_panel_power()` + `~240 мс` таймаута AUX на каждом пробуждении, hotplug и запросе композитора.
+  - **Безопасный пропуск старых кодеков `UVD`/`VCE` (`skip_dgpu_codecs=1`, без taint ядра и без правок GRUB):** однократный `kprobe` на `amdgpu_device_ip_block_add` (снимается сразу после загрузки `amdgpu`, тройная защита: DMI + точный поток `probe` встроенной dGPU + `copy_from_kernel_nofault()` по `(type, major, minor)` и имени `"uvd_v3_1"`/`"vce_v1_0"`) пропускает устаревшие кодеки AMD, т.к. VA-API работает на Intel `i965` — экономит `~660 мс` на каждом пробуждении и убирает `VCE busy` (можно вернуть обратно через `apple_gmux.skip_dgpu_codecs=0`).
+  - **Быстрый HPD без коллизий мьютексов + автосон `2000 мс`:** убран лишний `msleep(150)`, устранена конкуренция `gmux_dpms_sanitize` с `gmux_hotplug_work_fn` за `mode_config.mutex`, ускорен опрос PCIe (`usleep_range(3000, 5000)` → `46–51 мс`), а `runpm_autosuspend_ms=2000` ускоряет выключение примерно на секунду без отскоков Mutter.
+- **Нативное системное уведомление при подключении кабеля в режиме «Только Intel» (`mbp-gpu-sync` + `probe_displays`):**
+  - Втыкание Thunderbolt / MiniDP / HDMI в строгом режиме **Intel (`0W`)** показывает системное уведомление (`org.freedesktop.Notifications` в стиле вашей ОС, автоязык **RU / EN / ZH / ES**) с кнопками **`Включить (режим Auto)`** (один атомарный `pkexec set-mode auto --probe` → ядерный `probe_displays=1` → **`0.98 с`** до картинки!) и **`Игнорировать`** (умная логика plug/unplug: при вытыкании кабеля после «Игнорировать» уведомление не дублируется, а если выдернуть кабель, пока баннер на экране — он сам исчезает).
+- **Исправление «зомби»-коннектора при быстром перетыкании `DP-3 ↔ DP-4`:** `gmux_dpms_sanitize_work_fn` теперь проверяет реально активный CRTC вместо простого `!conn->encoder`, поэтому AMD гарантированно уходит в `D3cold` (`0W`) даже при быстрой смене портов Thunderbolt.
+
+<details>
+<summary>Ранее в <code>v2.0.0</code> (База)</summary>
+
+- Нативный `AMDGPU_RUNPM_PX` (`D3cold 0W`, `DynOff ↔ DynPwr`) без пересборки `amdgpu.ko`, аппаратный HPD auto-wake (`hotplug_wake=1`), `gpu-run` без `pkexec`, GDM/boot grace, самоадаптирующийся фикс утечки `pm_runtime` в `amdgpu_display_crtc_set_config()` и контроллер кулеров GPU + VRM + CPU (`mbp-fan-ctl`, фикс SMC `BD_PROCHOT`).
+
+</details>
 
 > **Область действия:** Встроенная Retina eDP-панель остаётся на **Intel Iris Pro 5200** (`force_igd=1` + `mbp115-ddi4`), а **AMD Radeon R9 M370X** спит в `D3cold` (`0W`) и мгновенно просыпается без перезагрузки для внешних мониторов (Thunderbolt 2 / MiniDP / HDMI), `gpu-run` и `DRI_PRIME`.
 >
@@ -18,19 +26,33 @@
 
 ---
 
-## Подтверждённые замеры на `MacBookPro11,5` (`v2.0.0`)
+## Подтверждённые замеры на `MacBookPro11,5` (`v2.1.0`)
 
-| Показатель | До (стоковый `apple-gmux` + `mbpfan`) | После (`v2.0.0`: `apple-gmux-mbp115` + `mbp-fan-ctl`) |
+### Ускорение `v2.0.0 → v2.1.0` (точные замеры по `journalctl -o short-precise`)
+
+| Сценарий | Было (`v2.0.0`) | Стало (`v2.1.0`) | Ускорение |
+| --- | --- | --- | --- |
+| Инициализация `amdgpu` при старте ОС | `1.18 с` | **`0.19 с`** | **6.2× быстрее** |
+| Втыкание Thunderbolt 2 / MiniDP из `0W` (`Auto` → Mutter GBM) | `~3.0 с` | **`0.92 с`** (`0.77 с` ядерный HPD) | **3× быстрее** |
+| Клик **`Включить (режим Auto)`** из Intel-уведомления → Mutter GBM | `3.21 с` *(два `pkexec`)* | **`0.98 с`** *(1 клик, 1 `pkexec`)* | **3.3× быстрее** |
+| Определение вытыкания кабеля в ядре (`gmux-hotplug`) | `589 мс` | **`31–75 мс`** | **8–19× быстрее** |
+| Возврат AMD в `D3cold` (`0W`) после отключения CRTC / `gpu-run` | `~3.6–5.0 с` | **`2.0–2.6 с`** | **~1.5–2× быстрее** |
+| Холодный `gpu-run glxinfo -B` из `0W` (ноль `pkexec`) | `1.19–1.34 с` | **`0.87 с`** (`46–51 мс` PCI ready) | **~1.4–1.5× быстрее** |
+| Быстрое перетыкание портов `DP-3 ↔ DP-4` → сон `0W` | Могла остаться в `D0` (`dpms=On`) | **`D3cold` (`0W`) за `2.63 с`** | **Исправлено** |
+| Предупреждения `VCE busy` при пробуждении | Были | **0** *(отмена: `skip_dgpu_codecs=0`)* | **Устранено** |
+
+### Общее сравнение (стоковый Linux vs. `v2.1.0`)
+
+| Показатель | До (стоковый `apple-gmux` + `mbpfan`) | После (`v2.1.0`: `apple-gmux-mbp115` + `mbp-fan-ctl`) |
 | --- | --- | --- |
-| Готовность PCIe Gen 3 x8 (`01:00.0` + `01:00.1`) | Гонка (~6 мс GPE при мёртвой шине) | **`53–54 мс`** (`gpu=0x68211002 aud=0xaab01002`) |
+| Готовность PCIe Gen 3 x8 (`01:00.0` + `01:00.1`) | Гонка (~6 мс GPE при мёртвой шине) | **`46–51 мс`** (`gpu=0x68211002 aud=0xaab01002`) |
 | Простой dGPU с открытым `card2` в GNOME 51 Wayland | Зависала в `D0` (~8–12 Вт) или `OFF` ломал мониторы | **`D3cold` (`0W`, `DynOff`)** — `5004/5000 мс` без пробуждений |
-| Подключение Thunderbolt 2 / MiniDP из `0W` (`D3cold`) | Чёрный экран / нет автопробуждения | **`~1.5–2 с`** автопробуждение → `2560×1440 @ 164.96 Гц` (DP 1.2) |
-| Отключение Thunderbolt 2 / MiniDP → возврат в `0W` | Оставалась в `D0` (утечка `pm_runtime` / `DPMS=On`) | **`~4–5 с`** чистый `D3cold` (`0W`), без отскоков |
-| `gpu-run glxinfo -B` из `0W` (ноль `pkexec`) | Зависание `atombios` / `Cannot create addrlib` | **`1.19 с`** → `R9 M370X (2048MB, OpenGL 4.6 ACO)` → `0W` за `5.0 с` |
-| Загрузка и вход в GDM (`plymouth-quit-wait` + `card2`) | Задержка `10.3 с` + `Failed to open gpu card2: InvalidArgs` | **`10.07 с`** вся загрузка (`3.26 с` Plymouth), **0 `InvalidArgs`** |
+| Подключение Thunderbolt 2 / MiniDP из `0W` (`D3cold`) | Чёрный экран / нет автопробуждения | **`0.92 с`** до Mutter GBM → `2560×1440 @ 164.96 Гц` (DP 1.2) |
+| Подключение кабеля в режиме «Только Intel» | Никакой реакции (нужно вручную менять режим и перетыкать) | **Системное уведомление (`ru`/`en`/`zh`/`es`)** → 1 клик (**`0.98 с`**) или `Игнорировать` |
+| `gpu-run glxinfo -B` из `0W` (ноль `pkexec`) | Зависание `atombios` / `Cannot create addrlib` | **`0.87 с`** → `R9 M370X (2048MB, OpenGL 4.6 ACO)` → `0W` за `2.2 с` |
 | Частота CPU при активной AMD | Зажата на **`800 МГц`** (SMC `BD_PROCHOT`, iGPU `200 МГц`) | **`3700 МГц`** турбо (`PROCHOT_NOW=0`), тихие `2160/2000 RPM` на Intel |
-| Сон S3 `deep` (`Auto/Off` и `AMD/On` + закрытая крышка) | `CORBRP=65535`, `ring gfx -110`, нагрев с TB2 | **0 ошибок**, холодный S3 (`PEG1`/`PEG0` отключены), чистый выход |
-| Живое переключение (`Auto ↔ Intel ↔ AMD`) | Требовалась перезагрузка (`0xbb/gpu-switch`) | **`81–1142 мс`** на лету без перезагрузки |
+| Ночной сон S3 `deep` (`6.5 ч` реальный тест) | `CORBRP=65535`, `ring gfx -110`, нагрев с TB2 | **`−0.47%` батареи (`~0.07%/ч`)**, **0 ложных пробуждений**, **0 ошибок** |
+| Живое переключение (`Auto ↔ Intel ↔ AMD`) | Требовалась перезагрузка (`0xbb/gpu-switch`) | **Мгновенно на лету**, без перезагрузки |
 
 ---
 
@@ -58,9 +80,10 @@
 2. **Порча PCI-конфига `01:00.1` мусором `0xffffffff` в S3:** `pci_pm_suspend_noirq()` сохраняет `0xffffffff` в конфиг аудио-функции `01:00.1`, что после пробуждения ломает и `snd_hda_intel` (`CORBRP=65535`), и `amdgpu` (`ring gfx timeout`). Фикс кэширует эталонный `pci_saved_state` для `01:00.0` и `01:00.1` и восстанавливает его до обращения драйверов.
 3. **Неработающие внешние мониторы при статическом `vgaswitcheroo OFF`:** Решено через `runpm_px=1` (однократный `kprobe` на `amdgpu_pci_probe` включает нативный `AMDGPU_RUNPM_PX` без пересборки `amdgpu.ko`) + `hotplug_wake=1` (перехватывает аппаратный HPD от `gmux` на `gpe16` и будит AMD через `pm_runtime_get_sync()`). Также исправлен баг `t2linux` `force_igd`, сбрасывавший `GMUX_PORT_SWITCH_EXTERNAL` (`0x40`) в `IGD`.
 4. **Два бага апстримного `amdgpu.dc=0` (Linux 6.7–7.4+):** утечка `pm_runtime` в `amdgpu_display_crtc_set_config()` (самоадаптирующийся `kretprobe`) и залипание отключённых портов в `DPMS=On` (`gmux_dpms_sanitize_work_fn` с повтором при `RPM_RESUMING` и `system_percpu_wq` на Linux ≥ 6.18).
-5. **Скрытые блокировщики `D3cold`:** TLP `SOUND_POWER_SAVE_ON_PRF=0` (держал `01:00.1` активным на зарядке и блокировал `01:00.0` через `devlink`), чтение `current_link_speed` (будит `D3cold` через `pci_config_pm_runtime_get()`) и слишком короткий таймер сна (исправлено `runpm_autosuspend_ms=3000`).
-6. **Гонка `TakeDevice(/dev/dri/card2)` на экране входа GDM:** `boot-apply` держит `power/control="on"` во время Plymouth и GDM (с 60-секундным таймером страховки), пока `mbp-gpu-sync` после входа не вызовет `session-ready`.
-7. **Троттлинг Apple SMC `BD_PROCHOT` (`800 МГц` CPU / `200 МГц` iGPU):** доказано через регистры Haswell MSR (`0x690`, `0x6B0`, `0x19C`, `0x1B1`) — `mbpfan` смотрит только на CPU и держит кулеры на 2160 RPM, пока AMD греет `TG0P` до ~59°C, из-за чего SMC включает аварийный `BD_PROCHOT`. `mbp-fan-ctl` учитывает и CPU, и датчики GPU/VRM/радиатора из `applesmc` (не трогая `amdgpu` PCI/hwmon → ноль пробуждений `D3cold`).
+5. **Скрытые блокировщики `D3cold`:** TLP `SOUND_POWER_SAVE_ON_PRF=0` (держал `01:00.1` активным на зарядке и блокировал `01:00.0` через `devlink`), чтение `current_link_speed` (будит `D3cold` через `pci_config_pm_runtime_get()`) и «зомби»-коннектор при быстром перетыкании `DP-3 ↔ DP-4` (исправлено проверкой активного CRTC + `runpm_autosuspend_ms=2000`).
+6. **Скрытые `~1.2–1.7 с` задержки пробуждения в `amdgpu` (`eDP-2` + `UVD`/`VCE`):** `amdgpu_atombios_encoder_set_edp_panel_power()` крутил `300 мс` `mdelay(1)` + `240 мс` AUX на пустом `card2-eDP-2` по 2–3 раза за пробуждение (`disable_muxed_edp=1`), а устаревшие `uvd_v3_1` + `vce_v1_0` тратили `663 мс` и сыпали `VCE busy` (`skip_dgpu_codecs=1`, отменяется через `apple_gmux.skip_dgpu_codecs=0`).
+7. **Гонка `TakeDevice(/dev/dri/card2)` на экране входа GDM:** `boot-apply` держит `power/control="on"` во время Plymouth и GDM (с 60-секундным таймером страховки), пока `mbp-gpu-sync` после входа не вызовет `session-ready`.
+8. **Троттлинг Apple SMC `BD_PROCHOT` (`800 МГц` CPU / `200 МГц` iGPU):** доказано через регистры Haswell MSR (`0x690`, `0x6B0`, `0x19C`, `0x1B1`) — `mbpfan` смотрит только на CPU и держит кулеры на 2160 RPM, пока AMD греет `TG0P` до ~59°C, из-за чего SMC включает аварийный `BD_PROCHOT`. `mbp-fan-ctl` учитывает и CPU, и датчики GPU/VRM/радиатора из `applesmc` (не трогая `amdgpu` PCI/hwmon → ноль пробуждений `D3cold`).
 
 > [!CAUTION]
 > - **НИКОГДА не делайте `unbind` для `snd_hda_intel` (`0000:01:00.1`), пока dGPU в `D3cold` / `0xffffffff`** — `azx_remove()` зависнет в `D`-сне и заблокирует перезагрузку.
@@ -79,12 +102,12 @@
    sudo bash tools/install-ddi4-dkms.sh
    ```
    Добавьте `softdep i915 pre: apple-gmux mbp115_ddi4` в `/etc/modprobe.d/mbp115-gpu.conf`, включите `apple-gmux mbp115_ddi4 i915` в initramfs и пересоберите initramfs.
-3. **Установка `apple-gmux-mbp115` DKMS (`v2.0`):**
+3. **Установка `apple-gmux-mbp115` DKMS (`v2.1`):**
    Убедитесь, что стоят заголовки ядра и в загрузчике есть запасное ядро:
    ```bash
    sudo bash tools/install-gmux-dkms.sh
    ```
-   *(Обновление с `v1.0` выполняется автоматически. На дистрибутивах, где R9 M370X берет драйвер `radeon`, добавьте `radeon.si_support=0 amdgpu.si_support=1`. Для ядер, сильно отличающихся от Linux 7.4, применяйте `patches/0001`–`0003`.)*
+   *(Обновление с `v2.0` и `v1.0` выполняется автоматически. На дистрибутивах, где R9 M370X берет драйвер `radeon`, добавьте `radeon.si_support=0 amdgpu.si_support=1`. Для ядер, сильно отличающихся от Linux 7.4, применяйте `patches/0001`–`0003`.)*
 4. **Установка переключателя, хука сна и контроллера кулеров + GNOME 50/51:**
    ```bash
    sudo bash gpu-switcher/install.sh --with-sleep-hook --with-fan-ctl

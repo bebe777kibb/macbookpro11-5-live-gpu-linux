@@ -31,6 +31,7 @@ PCI_DEVICES_DIR = Path("/sys/bus/pci/devices")
 DRM_DIR = Path("/sys/class/drm")
 POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
 HOTPLUG_WAKE_PARAM = Path("/sys/module/apple_gmux/parameters/hotplug_wake")
+PROBE_DISPLAYS_PARAM = Path("/sys/module/apple_gmux/parameters/probe_displays")
 
 STATE_DIR = Path("/var/lib/mbp-gpu")
 MODE_FILE = STATE_DIR / "mode"
@@ -43,7 +44,7 @@ LOCK_FILE = RUN_DIR / "lock"
 HELPER_API_VERSION = 4
 VALID_MODES = ("auto", "integrated", "discrete")
 VALID_DPM_POLICIES = ("auto", "high_on_ac")
-DEFAULT_AUTOSUSPEND_MS = 3000
+DEFAULT_AUTOSUSPEND_MS = 2000
 
 
 def read_text(path: Path, default: str = "") -> str:
@@ -505,6 +506,19 @@ def power_off_dgpu(force: bool = False, quick: bool = True) -> tuple[bool, str, 
     return (True, "dgpu_powered_off", "")
 
 
+def probe_external_displays_sysfs() -> None:
+    """Fallback DRM connector detect trigger via sysfs (updates connector status/EDID)."""
+    if not DRM_DIR.exists():
+        return
+    card_name, _, _ = find_dgpu_drm_nodes(DGPU_PCI)
+    if not card_name:
+        return
+    for status_file in sorted(DRM_DIR.glob(f"{card_name}-*/status")):
+        if "eDP" in status_file.parent.name:
+            continue
+        write_sysfs(status_file, "detect")
+
+
 def cmd_check_displays() -> tuple[int, dict]:
     sw = parse_switcheroo()
     if not sw["available"]:
@@ -513,6 +527,29 @@ def cmd_check_displays() -> tuple[int, dict]:
         return (1, st)
 
     runpm = is_runpm_active(sw)
+    if runpm and PROBE_DISPLAYS_PARAM.exists():
+        # Trigger the exact kernel gmux-hotplug DRM probe + HOTPLUG=1 uevent path.
+        # Works identically to physically plugging the cable on GNOME/KDE/Hyprland/Sway.
+        ensure_hda_power_save()
+        set_autosuspend_delay(DEFAULT_AUTOSUSPEND_MS)
+        if write_sysfs(PROBE_DISPLAYS_PARAM, "1"):
+            ext: list[str] = []
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                time.sleep(0.08)
+                if is_dgpu_truly_on():
+                    ext = get_external_displays()
+                    if ext:
+                        break
+            if ext:
+                apply_dpm(mode=get_mode())
+                st = build_state(f"external_display_found:{','.join(ext)}", "")
+                save_state(st)
+                return (0, st)
+            st = build_state("no_external_display", "")
+            save_state(st)
+            return (0, st)
+
     was_off = not is_dgpu_truly_on(sw)
     if was_off:
         ok, act, err = power_on_dgpu()
@@ -520,9 +557,15 @@ def cmd_check_displays() -> tuple[int, dict]:
             st = build_state(act, err)
             save_state(st)
             return (1, st)
-        time.sleep(0.6)
+        time.sleep(0.4)
 
+    probe_external_displays_sysfs()
     ext = get_external_displays()
+    if not ext:
+        time.sleep(0.4)
+        probe_external_displays_sysfs()
+        ext = get_external_displays()
+
     if runpm and get_mode() != "discrete":
         set_runpm_control("auto")
         if not ext and was_off:
@@ -746,6 +789,7 @@ def main() -> int:
     cmd = args[0]
     force = "--force" in args[1:]
     keep_on = "--keep-on" in args[1:]
+    probe_displays = "--probe" in args[1:]
 
     ensure_dirs()
     with open(LOCK_FILE, "w", encoding="utf-8") as lock_fh:
@@ -783,12 +827,17 @@ def main() -> int:
                 set_persisted_mode(new_mode)
                 if runpm:
                     set_hotplug_wake(True)
-                if keep_on:
+                if probe_displays:
+                    if runpm:
+                        set_runpm_control("auto")
+                    rc, st = cmd_check_displays()
+                elif keep_on:
                     if runpm:
                         set_runpm_control("on")
                     if is_dgpu_truly_on():
                         apply_dpm(mode="auto")
                     st = build_state("mode_auto_dpm_relaxed", "")
+                    rc = 0
                 elif is_dgpu_truly_on():
                     ok, act, err = power_off_dgpu(force=False)
                     if ok:
@@ -798,11 +847,12 @@ def main() -> int:
                             set_runpm_control("auto")
                         apply_dpm(mode="auto")
                         st = build_state(f"mode_auto_kept_on:{act}", "")
+                    rc = 0
                 else:
                     if runpm:
                         set_runpm_control("auto")
                     st = build_state("mode_auto_igpu", "")
-                rc = 0
+                    rc = 0
             save_state(st)
         elif cmd == "dgpu-on":
             ok, act, err = power_on_dgpu()
