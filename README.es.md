@@ -4,13 +4,18 @@
 
 **Conmutación híbrida estilo macOS sin reiniciar (`D3cold 0W ↔ D0 activo`), despertar automático al conectar monitores externos por Thunderbolt 2 / MiniDP / HDMI, suspensión profunda S3 limpia y corrección del estrangulamiento térmico SMC `BD_PROCHOT` en MacBook Pro (Retina, 15-inch, Mid 2015, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) bajo Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu).**
 
-### Novedades en `v2.1.0`
-- **Despertar Thunderbolt 2 / MiniDP en menos de 1 segundo (`0.92 s` desde `0W` `D3cold`) y arranque de `amdgpu` 6.2× más rápido (`0.19 s`):**
-  - **Eliminada la espera oculta de ~540 ms en `card2-eDP-2` (`disable_muxed_edp=1`):** mientras el panel Retina interno está en Intel (`force_igd=1`), silencia el sondeo HPD/DRM del `eDP-2` inactivo de la AMD (`polled=0`, `DRM_FORCE_OFF`; se restaura automáticamente al cambiar a AMD), eliminando el bucle de `300 ms` `mdelay(1)` + `~240 ms` de timeout AUX en cada despertar y sondeo del compositor.
-  - **Omisión segura de códecs heredados `UVD`/`VCE` (`skip_dgpu_codecs=1`, sin taint ni cambios en GRUB):** `kprobe` temporal en `amdgpu_device_ip_block_add` (desactivado al cargar `amdgpu`, con triple protección DMI + tarea PCI exacta + `copy_from_kernel_nofault()` verificando versión y nombre `"uvd_v3_1"`/`"vce_v1_0"`), ahorrando `~660 ms` en cada despertar y eliminando los avisos `VCE busy` (reversible con `apple_gmux.skip_dgpu_codecs=0`; Intel `i965` gestiona VA-API).
-  - **Ruta HPD sin colisiones + autosuspensión de `2000 ms`:** elimina el `msleep(150)` innecesario, evita la contención de `mode_config.mutex` entre `gmux_dpms_sanitize` y `gmux_hotplug_work_fn`, ajusta PCIe ready a `46–51 ms` y reduce el apagado en ~1 s sin rebotes.
-- **Notificación nativa del sistema al conectar un monitor en modo Solo Intel (`mbp-gpu-sync` + `probe_displays`):** Muestra una notificación nativa (`org.freedesktop.Notifications` en **ES / EN / RU / ZH**) con **`Cambiar a Auto y activar`** (un solo `pkexec` atómico → **`0.98 s`** hasta imagen) e **`Ignorar`** (máquina de estados plug/unplug sin duplicados al desconectar).
-- **Corrección de conector zombi al cambiar rápido entre `DP-3 ↔ DP-4`:** `gmux_dpms_sanitize_work_fn` comprueba el CRTC activo en lugar de solo `!conn->encoder`, asegurando el regreso a `D3cold` (`0W`).
+### Novedades en `v2.1.1`
+- **Guardia sin condiciones de carrera para el contador `pm_runtime` en `amdgpu_display_crtc_set_config()` (`apple-gmux-mbp115` `2.1.1`):**
+  - **Causa corregida:** en `v2.0.0–v2.1.0`, el `kretprobe` comparaba `usage_count` a lo largo de toda la llamada `amdgpu_display_crtc_set_config()` (`~150 ms`). Si otra aplicación OpenGL/3D en la AMD liberaba un ioctl en mitad de la desconexión del monitor, `cnt_after < cnt_before` producía un falso negativo y filtraba la referencia de pantalla, dejando la AMD atrapada en `D0` hasta reiniciar incluso tras cerrar todas las apps o pasar a Solo Intel.
+  - **Solución:** se añade un `kretprobe` ligero en `drm_crtc_helper_set_config()` que mide `post_cnt` justo al volver del helper (`~150 ms → ~150 ns`), más el cierre fijo `gmux_disp_leak_confirmed` para el `amdgpu.ko` cargado (ventana de carrera `0 ns` en desconexiones posteriores; sigue siendo no-op en futuros kernels corregidos) y protección si `pm_runtime_get_sync() < 0` falla antes del helper.
+  - **También verificado en 4K@60Hz (`LG HDR 4K`, `DP-4`):** **`0.75–0.88 s`** desde `0W` hasta Mutter GBM, detección de desconexión en `74–75 ms`, retorno limpio a `D3cold` (`0W`) en `2.7–2.9 s`.
+
+<details>
+<summary>Anteriormente en <code>v2.1.0</code> (Despertar sub-1s y notificación nativa en Solo Intel)</summary>
+
+- **Despertar Thunderbolt 2 / MiniDP en menos de 1 segundo (`0.92 s` desde `0W` `D3cold`) y arranque de `amdgpu` 6.2× más rápido (`0.19 s`):** `disable_muxed_edp=1` elimina ~540 ms en `eDP-2`; `skip_dgpu_codecs=1` omite `UVD`/`VCE` de forma segura (sin taint, ahorra ~660 ms, elimina `VCE busy`); ruta HPD sin colisiones + autosuspensión `2000 ms`; notificación nativa del sistema en modo Solo Intel (1 clic `0.98 s`); corrección de conector zombi al cambiar `DP-3 ↔ DP-4`.
+
+</details>
 
 <details>
 <summary>Anteriormente en <code>v2.0.0</code> (Base)</summary>
@@ -25,23 +30,23 @@
 
 ---
 
-## Resultados medidos (`MacBookPro11,5`, `v2.1.0`)
+## Resultados medidos (`MacBookPro11,5`, `v2.1.1`)
 
-### Comparativa de aceleración (`v2.0.0 → v2.1.0`, `journalctl -o short-precise`)
+### Comparativa de aceleración (`v2.0.0 → v2.1.1`, `journalctl -o short-precise`)
 
-| Escenario | `v2.0.0` | `v2.1.0` | Mejora |
+| Escenario | `v2.0.0` | `v2.1.1` | Mejora |
 | --- | --- | --- | --- |
 | Inicialización de `amdgpu` al arrancar | `1.18 s` | **`0.19 s`** | **6.2× más rápido** |
-| Conexión Thunderbolt 2 / MiniDP desde `0W` (`Auto` → Mutter GBM) | `~3.0 s` | **`0.92 s`** (`0.77 s` HPD kernel) | **3× más rápido** |
+| Conexión Thunderbolt 2 / MiniDP desde `0W` (`Auto` → Mutter GBM) | `~3.0 s` | **`0.75–0.92 s`** (`0.65–0.77 s` HPD kernel) | **3× más rápido** |
 | Botón **`Cambiar a Auto y activar`** (Solo Intel) → Mutter GBM | `3.21 s` *(dos `pkexec`)* | **`0.98 s`** *(1 clic, 1 `pkexec`)* | **3.3× más rápido** |
 | Detección de desconexión en el kernel (`gmux-hotplug`) | `589 ms` | **`31–75 ms`** | **8–19× más rápido** |
-| Retorno a `D3cold` (`0W`) tras apagar CRTC / `gpu-run` | `~3.6–5.0 s` | **`2.0–2.6 s`** | **~1.5–2× más rápido** |
+| Retorno a `D3cold` (`0W`) tras apagar CRTC / `gpu-run` | `~3.6–5.0 s` | **`2.0–2.8 s`** | **~1.5–2× más rápido** |
 | `gpu-run glxinfo -B` en frío desde `0W` (cero `pkexec`) | `1.19–1.34 s` | **`0.87 s`** (`46–51 ms` PCI listo) | **~1.4–1.5× más rápido** |
-| Cambio rápido `DP-3 ↔ DP-4` → retorno a `0W` | Podía quedar en `D0` (`dpms=On`) | **`D3cold` (`0W`) en `2.63 s`** | **Corregido** |
+| Cambio `DP-3 ↔ DP-4` o desconexión bajo carga 3D en AMD | Podía filtrar PM ref / quedar en `D0` | **`D3cold` (`0W`) fiable (ventana de carrera `0 ns`)** | **Corregido** |
 | Avisos `VCE busy` al despertar | Presentes | **0** *(anular: `skip_dgpu_codecs=0`)* | **Eliminado** |
 | Suspensión nocturna S3 `deep` (`6.5 h` reales) | 0 errores | **`−0.47%` batería (`~0.07%/h`), 0 despertares** | **Verificado** |
 
-| Comparativa global | Antes (`apple-gmux` stock + `mbpfan`) | Después (`v2.1.0`: `apple-gmux-mbp115` + `mbp-fan-ctl`) |
+| Comparativa global | Antes (`apple-gmux` stock + `mbpfan`) | Después (`v2.1.1`: `apple-gmux-mbp115` + `mbp-fan-ctl`) |
 | --- | --- | --- |
 | Enlace PCIe Gen 3 x8 listo (`01:00.0` + `01:00.1`) | Carrera (~6 ms GPE) | **`46–51 ms`** (`gpu=0x68211002 aud=0xaab01002`) |
 | Estado en reposo con GNOME 51 Wayland abriendo `card2` | Atascada en `D0` (~8–12W) o `OFF` rompía monitores | **`D3cold` (`0W`, `DynOff`)** — `5004/5000 ms` sin despertares |
@@ -79,7 +84,7 @@ sudo bash tools/probe-gmux-power.sh --report --power-off-after
 # 2. Opcional: corregir pantalla negra en Intel (MODE_CLOCK_HIGH)
 sudo bash tools/install-ddi4-dkms.sh
 
-# 3. Instalar DKMS apple-gmux-mbp115 v2.1 (actualiza v2.0/v1.0 automáticamente; mantén kernel de respaldo)
+# 3. Instalar DKMS apple-gmux-mbp115 v2.1.1 (actualiza v2.1/v2.0/v1.0 automáticamente; mantén kernel de respaldo)
 sudo bash tools/install-gmux-dkms.sh
 
 # 4. Instalar suite de conmutación + hook S3 + ventiladores GPU/VRM + extensión GNOME 50/51

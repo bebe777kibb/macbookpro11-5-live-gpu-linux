@@ -1,6 +1,6 @@
 # AGENTS.md — Instructions for AI Coding Agents
 
-If you are an AI agent helping a user diagnose, install, fix, or port **macbookpro11-5-live-gpu-linux** (`v2.1.0`) on their MacBook Pro, read [`skills/macbook-gpu-port/SKILL.md`](skills/macbook-gpu-port/SKILL.md) first and follow it strictly.
+If you are an AI agent helping a user diagnose, install, fix, or port **macbookpro11-5-live-gpu-linux** (`v2.1.1`) on their MacBook Pro, read [`skills/macbook-gpu-port/SKILL.md`](skills/macbook-gpu-port/SKILL.md) first and follow it strictly.
 
 ## Quick Rules
 - **Safety first (D-sleep trap):** Never unbind `snd_hda_intel` (`0000:01:00.1` or equivalent) while the dGPU is in `D3cold` / `0xffffffff` — it hangs shutdown/reboot in uninterruptible `D`-sleep.

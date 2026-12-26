@@ -879,7 +879,12 @@ static bool gmux_autosuspend_tuned;
 static bool gmux_edp_silenced;
 static u8 gmux_saved_edp_polled;
 static bool gmux_disp_krp_armed;
+static bool gmux_crtc_helper_krp_armed;
 static bool gmux_disp_ref_held;
+static bool gmux_disp_leak_confirmed;
+static struct task_struct *gmux_disp_active_task;
+static struct drm_device *gmux_disp_active_ddev;
+static atomic_t gmux_disp_post_helper_cnt = ATOMIC_INIT(-1);
 static DEFINE_SPINLOCK(gmux_disp_ref_lock);
 static bool gmux_mod_nb_registered;
 static unsigned long gmux_px_old_flags;
@@ -1167,6 +1172,29 @@ static int gmux_disp_set_config_entry(struct kretprobe_instance *ri,
 
 	data->ddev = ddev;
 	data->cnt_before = atomic_read(&ddev->dev->power.usage_count);
+	atomic_set(&gmux_disp_post_helper_cnt, -1);
+	WRITE_ONCE(gmux_disp_active_ddev, ddev);
+	smp_wmb();
+	WRITE_ONCE(gmux_disp_active_task, current);
+	return 0;
+}
+
+static int gmux_crtc_helper_entry(struct kretprobe_instance *ri,
+				  struct pt_regs *regs)
+{
+	if (current != READ_ONCE(gmux_disp_active_task))
+		return 1;
+	return 0;
+}
+
+static int gmux_crtc_helper_ret(struct kretprobe_instance *ri,
+				struct pt_regs *regs)
+{
+	struct drm_device *ddev = READ_ONCE(gmux_disp_active_ddev);
+
+	if (ddev && ddev->dev)
+		atomic_set(&gmux_disp_post_helper_cnt,
+			   atomic_read(&ddev->dev->power.usage_count));
 	return 0;
 }
 
@@ -1178,9 +1206,25 @@ static int gmux_disp_set_config_ret(struct kretprobe_instance *ri,
 	struct drm_crtc *crtc;
 	unsigned long flags;
 	bool active = false;
+	bool leaked;
+	int post_cnt;
 	int cnt_after;
 
+	post_cnt = atomic_xchg(&gmux_disp_post_helper_cnt, -1);
+	if (READ_ONCE(gmux_disp_active_task) == current) {
+		WRITE_ONCE(gmux_disp_active_task, NULL);
+		WRITE_ONCE(gmux_disp_active_ddev, NULL);
+	}
+
 	if (!ddev || !ddev->dev)
+		return 0;
+
+	/*
+	 * If pm_runtime_get_sync() failed before drm_crtc_helper_set_config()
+	 * even ran, amdgpu jumped straight to out: without touching
+	 * have_disp_power_ref.
+	 */
+	if (gmux_crtc_helper_krp_armed && post_cnt < 0)
 		return 0;
 
 	drm_for_each_crtc(crtc, ddev) {
@@ -1202,9 +1246,22 @@ static int gmux_disp_set_config_ret(struct kretprobe_instance *ri,
 		 * clears have_disp_power_ref when the last CRTC disables without dropping
 		 * the held display runtime PM ref (only drops its own entry get_sync ref),
 		 * leaking usage_count += 1 forever and blocking DynOff.
-		 * Self-adapts: on fixed kernels cnt_after < cnt_before, so this is a no-op.
+		 *
+		 * Measuring post_cnt right after drm_crtc_helper_set_config() shrinks the
+		 * self-adaptation window from ~150 ms to ~150 ns (immune to concurrent GPU
+		 * apps dropping ioctl refs mid-modeset). Once confirmed on this loaded
+		 * amdgpu.ko, gmux_disp_leak_confirmed latches true (0 ns race window).
+		 * On fixed future kernels, cnt_after <= post_cnt - 2, so this is a no-op.
 		 */
-		if (cnt_after >= data->cnt_before && cnt_after > 0) {
+		if (gmux_disp_leak_confirmed)
+			leaked = true;
+		else if (post_cnt >= 0)
+			leaked = (cnt_after >= post_cnt - 1);
+		else
+			leaked = (cnt_after >= data->cnt_before);
+
+		if (leaked && cnt_after > 0) {
+			gmux_disp_leak_confirmed = true;
 			spin_unlock_irqrestore(&gmux_disp_ref_lock, flags);
 			pm_runtime_mark_last_busy(ddev->dev);
 			pm_runtime_put_autosuspend(ddev->dev);
@@ -1231,6 +1288,13 @@ static struct kprobe gmux_amdgpu_kp = {
 static struct kprobe gmux_amdgpu_ip_kp = {
 	.symbol_name = "amdgpu_device_ip_block_add",
 	.pre_handler = gmux_amdgpu_ip_add_pre,
+};
+
+static struct kretprobe gmux_crtc_helper_krp = {
+	.kp.symbol_name = "drm_crtc_helper_set_config",
+	.entry_handler = gmux_crtc_helper_entry,
+	.handler = gmux_crtc_helper_ret,
+	.maxactive = 8,
 };
 
 static struct kretprobe gmux_disp_krp = {
@@ -1292,6 +1356,12 @@ static void gmux_disp_krp_arm(void)
 {
 	int ret;
 
+	if (!gmux_crtc_helper_krp_armed) {
+		gmux_crtc_helper_krp.kp.addr = NULL;
+		if (!register_kretprobe(&gmux_crtc_helper_krp))
+			gmux_crtc_helper_krp_armed = true;
+	}
+
 	if (gmux_disp_krp_armed)
 		return;
 	gmux_disp_krp.kp.addr = NULL;
@@ -1308,12 +1378,20 @@ static void gmux_disp_krp_disarm(void)
 {
 	unsigned long flags;
 
-	if (!gmux_disp_krp_armed)
-		return;
-	unregister_kretprobe(&gmux_disp_krp);
-	gmux_disp_krp_armed = false;
+	if (gmux_disp_krp_armed) {
+		unregister_kretprobe(&gmux_disp_krp);
+		gmux_disp_krp_armed = false;
+	}
+	if (gmux_crtc_helper_krp_armed) {
+		unregister_kretprobe(&gmux_crtc_helper_krp);
+		gmux_crtc_helper_krp_armed = false;
+	}
+	WRITE_ONCE(gmux_disp_active_task, NULL);
+	WRITE_ONCE(gmux_disp_active_ddev, NULL);
+	atomic_set(&gmux_disp_post_helper_cnt, -1);
 	spin_lock_irqsave(&gmux_disp_ref_lock, flags);
 	gmux_disp_ref_held = false;
+	gmux_disp_leak_confirmed = false;
 	spin_unlock_irqrestore(&gmux_disp_ref_lock, flags);
 }
 

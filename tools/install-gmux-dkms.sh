@@ -4,8 +4,8 @@
 set -euo pipefail
 
 PKG="apple-gmux-mbp115"
-VER="2.1"
-OLD_VERS=("2.0" "1.0")
+VER="2.1.1"
+OLD_VERS=("2.1" "2.0" "1.0")
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="${REPO_ROOT}/dkms/${PKG}"
 DST_DIR="/usr/src/${PKG}-${VER}"
