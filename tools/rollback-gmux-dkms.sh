@@ -4,7 +4,6 @@
 set -euo pipefail
 
 PKG="apple-gmux-mbp115"
-VER="1.0"
 KVER="$(uname -r)"
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -12,9 +11,13 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-echo "==> Removing ${PKG}/${VER} from DKMS"
-dkms remove "${PKG}/${VER}" --all || true
-rm -rf "/usr/src/${PKG}-${VER}"
+echo "==> Removing ${PKG} (all versions) from DKMS"
+for ver in 2.0 1.0; do
+  if dkms status "${PKG}/${ver}" 2>/dev/null | grep -q "${PKG}"; then
+    dkms remove "${PKG}/${ver}" --all || true
+  fi
+  rm -rf "/usr/src/${PKG}-${ver}"
+done
 
 echo "==> Rebuilding initramfs with stock apple-gmux"
 if command -v mkinitcpio >/dev/null 2>&1; then

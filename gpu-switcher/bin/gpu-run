@@ -79,7 +79,9 @@ def main() -> int:
 
     my_pid = os.getpid()
     resp = send_ctl({"cmd": "job-start", "pid": my_pid})
-    if resp.get("dgpu_power") != "on":
+    # Under native kernel runtime PM (runtime_pm=True), opening the DRM render node
+    # wakes the dGPU automatically with zero pkexec calls!
+    if not resp.get("runtime_pm") and resp.get("dgpu_power") != "on":
         print(
             f"gpu-run: failed to wake discrete GPU ({resp.get('last_error') or resp.get('error')})",
             file=sys.stderr,

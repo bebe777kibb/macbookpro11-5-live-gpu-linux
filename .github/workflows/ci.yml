@@ -27,7 +27,8 @@ jobs:
           PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile \
             gpu-switcher/helper/mbp-gpu-helper \
             gpu-switcher/bin/mbp-gpu-sync \
-            gpu-switcher/bin/gpu-run
+            gpu-switcher/bin/gpu-run \
+            gpu-switcher/fan-ctl/mbp-fan-ctl
 
       - name: Validate JSON, XML policy, and SVG icon
         run: |
@@ -51,8 +52,10 @@ jobs:
         run: |
           test -s patches/0001-apple-gmux-wait-dgpu-pci-ready.patch
           test -s patches/0002-apple-gmux-force-igd.patch
+          test -s patches/0003-apple-gmux-runpm-px-hotplug-wake.patch
           grep -q '^diff ' patches/0001-apple-gmux-wait-dgpu-pci-ready.patch
           grep -q '^diff ' patches/0002-apple-gmux-force-igd.patch
+          grep -q '^diff ' patches/0003-apple-gmux-runpm-px-hotplug-wake.patch
           bash tools/audit-pii.sh
 
   dkms-syntax-compile:

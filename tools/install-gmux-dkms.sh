@@ -4,7 +4,8 @@
 set -euo pipefail
 
 PKG="apple-gmux-mbp115"
-VER="1.0"
+VER="2.0"
+OLD_VER="1.0"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="${REPO_ROOT}/dkms/${PKG}"
 DST_DIR="/usr/src/${PKG}-${VER}"
@@ -30,6 +31,11 @@ cp -a "${SRC_DIR}/apple-gmux.c" "${SRC_DIR}/Makefile" "${SRC_DIR}/dkms.conf" "${
 chown -R root:root "${DST_DIR}"
 
 echo "==> Building & installing via DKMS (${PKG}/${VER}) for kernel ${KVER}"
+if dkms status "${PKG}/${OLD_VER}" 2>/dev/null | grep -q "${PKG}"; then
+  echo "==> Removing legacy ${PKG}/${OLD_VER} before upgrading to ${VER}"
+  dkms remove "${PKG}/${OLD_VER}" --all || true
+  rm -rf "/usr/src/${PKG}-${OLD_VER}"
+fi
 if dkms status "${PKG}/${VER}" 2>/dev/null | grep -q "${PKG}"; then
   dkms remove "${PKG}/${VER}" -k "${KVER}" || true
 fi
@@ -70,7 +76,8 @@ echo "==> Verifying module resolution & parameters"
 modinfo apple-gmux | grep -E '^(filename|vermagic|parm):' || true
 
 echo ""
-echo "==> Done! Keep a fallback kernel in your bootloader menu, reboot, and test:"
-echo "    sudo sh -c 'echo ON > /sys/kernel/debug/vgaswitcheroo/switch && dmesg | grep gmux-wait | tail -n 5'"
+echo "==> Done! Keep a fallback kernel in your bootloader menu, reboot, and verify:"
+echo "    cat /sys/bus/pci/devices/0000:01:00.0/power_state /sys/bus/pci/devices/0000:01:00.0/power/runtime_status"
+echo "    dmesg | grep -E 'gmux-(wait|runpm|hotplug)' | tail -n 10"
 echo "Rollback anytime with:"
 echo "    sudo bash ${REPO_ROOT}/tools/rollback-gmux-dkms.sh"

@@ -27,13 +27,16 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-echo "==> Removing helper, CLI, units, and Polkit files"
+echo "==> Removing helper, fan controller, CLI, units, and Polkit files"
 systemctl disable macbook-dgpu-off.service >/dev/null 2>&1 || true
+systemctl disable --now mbp-fan-ctl.service >/dev/null 2>&1 || true
 rm -f /usr/local/sbin/mbp-gpu-helper \
+      /usr/local/sbin/mbp-fan-ctl \
       /usr/local/bin/dgpu \
       /usr/share/polkit-1/actions/org.mbp.gpu-switcher.policy \
       /etc/polkit-1/rules.d/50-mbp-gpu-switcher.rules \
       /etc/systemd/system/macbook-dgpu-off.service \
+      /etc/systemd/system/mbp-fan-ctl.service \
       /usr/lib/systemd/system-sleep/mbp-gpu-switcher
 rm -rf /run/mbp-gpu
 
@@ -41,8 +44,10 @@ if [[ -d "$BACKUP_DIR" ]]; then
   echo "==> Restoring backed-up files from ${BACKUP_DIR}"
   for rel in \
     etc/systemd/system/macbook-dgpu-off.service \
+    etc/systemd/system/mbp-fan-ctl.service \
     usr/lib/systemd/system-sleep/mbp-gpu-switcher \
     usr/local/sbin/mbp-gpu-helper \
+    usr/local/sbin/mbp-fan-ctl \
     usr/local/bin/dgpu \
     usr/share/polkit-1/actions/org.mbp.gpu-switcher.policy \
     etc/polkit-1/rules.d/50-mbp-gpu-switcher.rules; do
@@ -51,6 +56,10 @@ if [[ -d "$BACKUP_DIR" ]]; then
       echo "    restored /${rel}"
     fi
   done
+  if [[ -f "${BACKUP_DIR}/mbpfan.was-enabled" ]]; then
+    systemctl enable --now mbpfan.service >/dev/null 2>&1 || true
+    echo "    re-enabled mbpfan.service"
+  fi
 fi
 
 if [[ "$REMOVE_USER" -eq 1 && -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then

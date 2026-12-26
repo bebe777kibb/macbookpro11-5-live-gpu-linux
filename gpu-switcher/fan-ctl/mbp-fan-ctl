@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""
+mbp-fan-ctl - GPU + VRM + CPU aware macOS-style fan controller for MacBookPro11,5.
+
+Why this exists instead of stock CPU-only mbpfan:
+  - Stock mbpfan only reads Intel coretemp and puts applesmc fans into MANUAL mode.
+  - When AMD Radeon R9 M370X (dGPU) is active, GPU die (TG0D), GPU VRM (TG0P), and
+    heatsink fins (Th2H) heat up while CPU stays <= 66C, leaving fans at ~2160 RPM.
+  - Once TG0P approaches ~58-59C with fans pinned at minimum, Apple SMC asserts
+    hardware BD_PROCHOT (clamping CPU to 800 MHz and Intel iGPU to 200 MHz!).
+  - mbp-fan-ctl reads ONLY coretemp + applesmc (never pokes amdgpu PCI/hwmon, so it
+    NEVER wakes a D3cold 0W dGPU) and smoothly cools both CPU and GPU/VRM zones.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+POLL_INTERVAL_S = 1.5
+
+# Smooth macOS-style thermal curve (effective temperature in Celsius -> fan fraction 0.0..1.0)
+# Quiet on Intel D3cold idle (<= 56C eff), proactive ramp when AMD heats GPU/VRM (58..78C).
+CURVE_POINTS = (
+    (57.0, 0.00),
+    (61.0, 0.22),
+    (66.0, 0.48),
+    (72.0, 0.75),
+    (78.0, 0.95),
+    (82.0, 1.00),
+)
+
+# Max RPM change per poll tick for smooth, non-hunting acoustics
+MAX_STEP_UP_RPM = 280
+MAX_STEP_DOWN_RPM = 110
+
+# Calibrated against live MacBookPro11,5 SMC measurements:
+# - Intel D3cold idle (TG0P ~49.5C, Th1H ~48.5C, Th2H ~46C, TP0P ~51C): all <= 56C eff -> silent 2160/2000 RPM
+# - AMD active (TG0D ~64C, TG0P ~55-58C, Th2H ~52-54C): ramps smoothly to 3300-4600 RPM BEFORE SMC BD_PROCHOT (~59C TG0P)
+SMC_OFFSETS = {
+    "TG0D": 0.0,   # AMD GPU die
+    "TG0F": 4.0,   # AMD GPU fin / heatsink
+    "TG0P": 6.5,   # AMD GPU proximity / VRM
+    "Th1H": 7.0,   # Left heatsink fin
+    "Th2H": 9.5,   # Right heatsink fin (GPU side)
+    "TP0P": 4.5,   # Platform / charger proximity
+    "Ta0P": 12.0,  # Airflow / ambient board
+}
+
+
+def read_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def write_text(path: Path, value: str) -> bool:
+    try:
+        path.write_text(value, encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def find_applesmc_hwmon() -> Path | None:
+    base = Path("/sys/devices/platform/applesmc.768/hwmon")
+    if base.exists():
+        for d in sorted(base.glob("hwmon*")):
+            if (d / "fan1_target").exists() or (d / "fan1_output").exists():
+                return d
+    legacy = Path("/sys/devices/platform/applesmc.768")
+    if (legacy / "fan1_output").exists():
+        return legacy
+    return None
+
+
+def find_coretemp_inputs() -> list[Path]:
+    inputs: list[Path] = []
+    hwmon_root = Path("/sys/class/hwmon")
+    if not hwmon_root.exists():
+        return inputs
+    for d in sorted(hwmon_root.iterdir()):
+        try:
+            name = (d / "name").read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if name == "coretemp":
+            inputs.extend(sorted(d.glob("temp*_input")))
+    return inputs
+
+
+def index_smc_sensors(hwmon: Path) -> dict[str, Path]:
+    sensors: dict[str, Path] = {}
+    for lbl_path in sorted(hwmon.glob("temp*_label")):
+        try:
+            name = lbl_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if name in SMC_OFFSETS:
+            inp = Path(str(lbl_path).replace("_label", "_input"))
+            if inp.exists():
+                sensors[name] = inp
+    return sensors
+
+
+def curve_fraction(temp_c: float) -> float:
+    if temp_c <= CURVE_POINTS[0][0]:
+        return CURVE_POINTS[0][1]
+    for (t0, f0), (t1, f1) in zip(CURVE_POINTS, CURVE_POINTS[1:]):
+        if temp_c <= t1:
+            return f0 + (f1 - f0) * ((temp_c - t0) / (t1 - t0))
+    return 1.0
+
+
+def valid_temp(raw_mc: int | None) -> float | None:
+    if raw_mc is None:
+        return None
+    c = raw_mc / 1000.0
+    # Filter unpopulated/faulty SMC diodes (-127C, -48C, 0C, >125C)
+    if c < 5.0 or c > 125.0:
+        return None
+    return c
+
+
+class Fan:
+    def __init__(self, hwmon: Path, idx: int) -> None:
+        self.idx = idx
+        self.hwmon = hwmon
+        self.min_rpm = read_int(hwmon / f"fan{idx}_min") or 2000
+        self.max_rpm = read_int(hwmon / f"fan{idx}_max") or 6000
+        self.target_path = (
+            hwmon / f"fan{idx}_target"
+            if (hwmon / f"fan{idx}_target").exists()
+            else hwmon / f"fan{idx}_output"
+        )
+        self.manual_path = (
+            hwmon / f"pwm{idx}_enable"
+            if (hwmon / f"pwm{idx}_enable").exists()
+            else hwmon / f"fan{idx}_manual"
+        )
+        self.is_pwm_api = self.manual_path.name.startswith("pwm")
+        self.cur_rpm = read_int(hwmon / f"fan{idx}_input") or self.min_rpm
+
+    def set_manual(self, enabled: bool) -> None:
+        if self.is_pwm_api:
+            write_text(self.manual_path, "1" if enabled else "2")
+        else:
+            write_text(self.manual_path, "1" if enabled else "0")
+
+    def set_rpm(self, desired_rpm: int) -> int:
+        # Re-assert manual control after S3 suspend/resume if SMC reset pwm_enable
+        if read_int(self.manual_path) != 1:
+            self.set_manual(True)
+        clamped = max(self.min_rpm, min(self.max_rpm, desired_rpm))
+        if clamped > self.cur_rpm + MAX_STEP_UP_RPM:
+            clamped = self.cur_rpm + MAX_STEP_UP_RPM
+        elif clamped < self.cur_rpm - MAX_STEP_DOWN_RPM:
+            clamped = self.cur_rpm - MAX_STEP_DOWN_RPM
+        clamped = max(self.min_rpm, min(self.max_rpm, clamped))
+        write_text(self.target_path, str(clamped))
+        self.cur_rpm = clamped
+        return clamped
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("mbp-fan-ctl must run as root", file=sys.stderr)
+        return 1
+
+    hwmon = find_applesmc_hwmon()
+    if not hwmon:
+        print("applesmc hwmon not found", file=sys.stderr)
+        return 1
+
+    core_inputs = find_coretemp_inputs()
+    smc_sensors = index_smc_sensors(hwmon)
+    fans = [Fan(hwmon, 1), Fan(hwmon, 2)]
+
+    running = True
+
+    def _stop(_sig, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    for fan in fans:
+        fan.set_manual(True)
+
+    print(
+        f"mbp-fan-ctl started: hwmon={hwmon}, coretemp={len(core_inputs)}, "
+        f"smc={sorted(smc_sensors.keys())}, "
+        f"fan1={fans[0].min_rpm}-{fans[0].max_rpm}, fan2={fans[1].min_rpm}-{fans[1].max_rpm}",
+        flush=True,
+    )
+
+    try:
+        while running:
+            cpu_temps = [t for p in core_inputs if (t := valid_temp(read_int(p))) is not None]
+            cpu_max = max(cpu_temps) if cpu_temps else 50.0
+
+            smc_eff_left = [cpu_max]
+            smc_eff_right = [cpu_max]
+
+            for name, path in smc_sensors.items():
+                t = valid_temp(read_int(path))
+                if t is None:
+                    continue
+                eff = t + SMC_OFFSETS[name]
+                if name in ("TG0D", "TG0F", "TG0P", "Th2H"):
+                    smc_eff_right.append(eff)
+                    # Shared heatpipe: left fan also helps cool GPU/VRM (slightly gentler)
+                    smc_eff_left.append(eff - 2.0)
+                else:
+                    smc_eff_left.append(eff)
+                    smc_eff_right.append(eff)
+
+            left_frac = curve_fraction(max(smc_eff_left))
+            right_frac = curve_fraction(max(smc_eff_right))
+
+            for fan, frac in ((fans[0], left_frac), (fans[1], right_frac)):
+                desired = int(round(fan.min_rpm + frac * (fan.max_rpm - fan.min_rpm)))
+                fan.set_rpm(desired)
+
+            time.sleep(POLL_INTERVAL_S)
+    finally:
+        for fan in fans:
+            fan.set_manual(False)
+        print("mbp-fan-ctl stopped (restored SMC auto fan mode)", flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

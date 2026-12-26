@@ -1,73 +1,89 @@
-# MacBookPro11,5 Live GPU Switching & S3 Sleep Fix on Linux (Mid 2015 MacBook Pro 15" — Iris Pro 5200 + AMD R9 M370X)
+# MacBookPro11,5 Live GPU Switching, Thunderbolt Auto-Wake & S3/Thermal Fix on Linux (Mid 2015 MacBook Pro 15" — Iris Pro 5200 + AMD R9 M370X)
 
 **English** · [Русский](README.ru.md) · [中文](README.zh-CN.md) · [Español](README.es.md)
 
-**True zero-reboot, macOS-style live discrete GPU power-cycling (`0W ↔ ON`), clean S3 deep sleep/resume, and on-demand PRIME switching on MacBook Pro (Retina, 15-inch, Mid 2015, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) under Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu).**
+**True macOS-style, zero-reboot hybrid discrete GPU switching (`D3cold 0W ↔ active D0`), automatic Thunderbolt 2 / MiniDP / HDMI external monitor hotplug wake, clean S3 deep sleep/resume, and SMC `BD_PROCHOT` thermal fix on MacBook Pro (Retina, 15-inch, Mid 2015, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) under Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu).**
 
-For years, Arch/CachyOS/Linux threads reported that once you ran `echo OFF > /sys/kernel/debug/vgaswitcheroo/switch` (or `dgpu-off`) on a `MacBookPro11,5`, waking the AMD R9 M370X back up without a reboot (`0xbb/gpu-switch`) was impossible — and even after S3 deep sleep, the discrete GPU would hang on its first 3D frame. This repository documents **all three measured root causes**, ships the **DMI-guarded `apple-gmux` fix** (`+226` lines with DMI quirk table & S3 PCI saved-state restore, patch + DKMS), includes the **`mbp115-ddi4`** black-screen workaround, a **safe universal timing probe** for other MacBook Pros, a **portable live switcher stack (`gpu-run`, `DRI_PRIME`, compatible alongside `switcheroo-control`) + GNOME 50/51 Quick Settings extension**, and an **installable AI-agent skill** so owners of other MacBook Pros can safely test and contribute support.
+### What's New in `v2.0.0`
+- **Native kernel `AMDGPU_RUNPM_PX` (`D3cold 0W`, `DynOff ↔ DynPwr`) without recompiling `amdgpu.ko`:** GNOME/Mutter keeps `/dev/dri/card*` permanently open while AMD sleeps at `0W` (`D3cold`).
+- **Automatic Thunderbolt 2 / MiniDP / HDMI Hotplug Wake (`hotplug_wake=1`):** Plug a monitor into a sleeping `0W` dGPU → hardware `gmux` HPD interrupt wakes AMD automatically (`53 ms` PCIe ready, `~1.5–2 s` to live `2560×1440 @ 164.96 Hz` picture) → unplugging returns cleanly to `D3cold` (`0W`) in `~4–5 s` with zero bounce.
+- **Zero-`pkexec` `gpu-run` offload (`~1.19 s` cold wake):** Opening the AMD render node wakes the dGPU natively via kernel runtime PM and puts it back to `0W` automatically after exit.
+- **Boot/GDM `TakeDevice` grace (`mbp-gpu-helper` v4 + `mbp-gpu-sync`):** Eliminates the `10.3 s` `plymouth-quit-wait` stall and `gnome-shell` `Failed to open gpu '/dev/dri/card2': Invalid argument` race at login.
+- **Workarounds for two upstream Linux 6.7–7.4+ `amdgpu.dc=0` runtime PM bugs:** Self-adapting `kretprobe` fixing the `amdgpu_display_crtc_set_config()` `pm_runtime` refcount leak (auto no-op on fixed kernels) + `gmux_dpms_sanitize_work_fn` fixing disconnected connectors defaulting to `DPMS=On` (`-EBUSY`).
+- **Optional GPU + VRM + CPU fan controller (`--with-fan-ctl` → `mbp-fan-ctl`):** Solves the Apple SMC `BD_PROCHOT` `800 MHz` CPU / `200 MHz` iGPU throttle caused by CPU-only `mbpfan` while reading **only** `coretemp` + `applesmc` (**0 wakes** to `D3cold`).
 
-> **Important scope note:** This solution keeps the **internal Retina eDP panel on Intel Iris Pro 5200** (`force_igd=1` + `mbp115-ddi4`) and dynamically power-cycles the **AMD R9 M370X** (`OFF ↔ ON` with zero reboot) for `gpu-run`, `DRI_PRIME`, and external displays. It does **not** live-mux the built-in display panel away from `i915` while a Wayland compositor is running.
-
-> **Disclaimer (`GPL-2.0-only`, AS-IS):** Tested **only** on a single `MacBookPro11,5` (`Linux 7.4.0-3-cachyos`, GNOME Shell `51.2` Wayland). Out-of-tree kernel modules carry risk — always keep a stock fallback kernel in your bootloader menu. See [`DISCLAIMER.md`](DISCLAIMER.md).
+> **Scope note:** The internal Retina eDP panel stays on **Intel Iris Pro 5200** (`force_igd=1` + `mbp115-ddi4`), while **AMD Radeon R9 M370X** dynamically sleeps in `D3cold` (`0W`) and wakes live with zero reboot for external displays (Thunderbolt 2 / MiniDP / HDMI), `gpu-run`, and `DRI_PRIME`. It does not live-mux the built-in panel away from `i915` while Wayland is running.
+>
+> **Disclaimer (`GPL-2.0-only`, AS-IS):** Verified **only** on a single physical `MacBookPro11,5` (**Intel Core i7-4870HQ**, `Linux 7.4.0-3-cachyos`, GNOME Shell `51.2` Wayland; the BTO **Core i7-4980HQ** `MacBookPro11,5` shares the exact same logic board, Iris Pro 5200, R9 M370X, and `gmux` v4.0.20). Out-of-tree kernel modules carry risk — always keep a stock fallback kernel in your bootloader menu. See [`DISCLAIMER.md`](DISCLAIMER.md).
 
 ---
 
-## Measured Live Results (`MacBookPro11,5`)
+## Measured Live Results (`MacBookPro11,5`, `v2.0.0`)
 
-| Metric | Before (stock `apple-gmux`) | After (`apple-gmux-mbp115`) |
+| Metric | Before (stock `apple-gmux` + `mbpfan`) | After (`v2.0.0`: `apple-gmux-mbp115` + `mbp-fan-ctl`) |
 | --- | --- | --- |
-| Hardware PCIe Gen 3 x8 link ready (`01:00.0` + `01:00.1`) | Race condition (~6 ms GPE return while link dead) | **`53 ms`** (`gpu=0x68211002 aud=0xaab01002`) |
-| Full live `OFF → ON` (GART + UVD + VCE + OpenGL 4.6 ACO) | 20 s `atombios` hang → crash / broken `card2` | **`~1.36 s`** (zero reboot) |
-| Full live `ON → OFF` (`discrete → auto`, `D3hot`/`D3cold`, `0W`) | Fine until next wake | **`~0.76 s`** (immediate) |
-| S3 `deep` sleep in `Auto` (`Off`) → wake → wake AMD → `glxinfo -B` | `CORBRP = 65535`, `BAR0 = 0xffffc004`, `ring gfx timeout` | **0 errors, OpenGL 4.6 ACO `2048MB`** (`01:00.1` restored cleanly) |
-| S3 `deep` sleep in `AMD` (`ON`, w/ `pre-suspend`) → wake → `glxinfo -B` | `ring gfx test failed (-110)` / `GPU Recovery Failed: -110` | **0 errors, OpenGL 4.6 ACO `2048MB`** (`IRQ 68`: `147 → 204`) |
-| `gpu-run glxinfo -B` | `MESA: error: amdgpu: Cannot create addrlib` | `AMD Radeon R9 M370X (radeonsi, verde, ACO)`, `2048MB`, `53–57°C` idle |
-| Daemon local `refresh` (0 `pkexec` calls) | — | **`0.69–0.98 ms`** |
-| Repeated `discrete → auto → integrated` cycles | `ring sdma1 timeout` / `ASIC reset failed -22` | **0 errors** |
+| Hardware PCIe Gen 3 x8 link ready (`01:00.0` + `01:00.1`) | Race (~6 ms GPE while link dead) | **`53–54 ms`** (`gpu=0x68211002 aud=0xaab01002`) |
+| Idle dGPU state with GNOME 51 Wayland holding `card2` | Stuck `D0` (~8–12W) or `OFF` broke external monitors | **`D3cold` (`0W`, `DynOff`)** — `5004/5000 ms` zero-wake verified |
+| Thunderbolt 2 / MiniDP plug-in from `0W` (`D3cold`) | Black screen / no auto-wake | **`~1.5–2 s`** auto-wake → `2560×1440 @ 164.96 Hz` (DP 1.2 HBR2) |
+| Thunderbolt 2 / MiniDP unplug → return to `0W` | Stuck `D0` (`pm_runtime` ref leak / `DPMS=On`) | **`~4–5 s`** clean `D3cold` (`0W`), zero bounce |
+| `gpu-run glxinfo -B` from cold `0W` (zero `pkexec`) | `atombios` hang / `Cannot create addrlib` | **`1.19 s`** → `R9 M370X (2048MB, OpenGL 4.6 ACO)` → `0W` in `5.0 s` |
+| Boot & GDM login (`plymouth-quit-wait` + `card2` attach) | `10.3 s` stall + `Failed to open gpu card2: InvalidArgs` | **`10.07 s`** total boot (`3.26 s` Plymouth), **0 `InvalidArgs`** |
+| CPU clock under active AMD dGPU load | Clamped **`800 MHz`** (SMC `BD_PROCHOT`, iGPU `200 MHz`) | **`3700 MHz`** turbo (`PROCHOT_NOW=0`), silent `2160/2000 RPM` on Intel idle |
+| S3 `deep` sleep/resume (`Auto/Off` & `AMD/On` + lid closed) | `CORBRP=65535`, `ring gfx -110`, hot lid on TB2 | **0 errors**, cold S3 (`PEG1`/`PEG0` wakeup disabled), clean wake |
+| Live mode switching (`Auto ↔ Intel ↔ AMD`) | Required reboot (`0xbb/gpu-switch`) | **`81–1142 ms`** live, zero reboot |
 
 ---
 
-## Exact Errors Fixed (Search Index)
+## Exact Errors & Symptoms Fixed (Search Index)
 
-If you hit any of these errors in `dmesg` or journal logs on a dual-GPU MacBook Pro (`A1398`, `MacBookPro11,5`, `i7-4870HQ` / `i7-4980HQ`, `1002:6821`, `1002:aab0`, `apple-gmux`, `vga_switcheroo`, `vgaswitcheroo`) running Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu, or another distro, you are in the right place:
+If you hit any of these in `dmesg`, `journalctl`, or daily use on a dual-GPU MacBook Pro (`A1398`, `MacBookPro11,5`, `i7-4870HQ` / `i7-4980HQ`, `1002:6821`, `1002:aab0`, `apple-gmux`, `vga_switcheroo`, `vgaswitcheroo`) under Arch Linux, CachyOS, Omarchy, Fedora, or Ubuntu:
 
-- `Unable to change power state from D3cold to D0, device inaccessible`
-- `Unable to change power state from D3hot to D0, device inaccessible`
+- `Unable to change power state from D3cold to D0, device inaccessible` / `D3hot to D0`
 - `[drm:atom_op_jump [amdgpu]] *ERROR* atombios stuck in loop for more than 20secs aborting`
-- `amdgpu asic init failed` / `ring gfx test failed (-110)`
+- `amdgpu asic init failed` / `ring gfx test failed (-110)` / `GPU Recovery Failed: -110`
 - `MESA: error: amdgpu: Cannot create addrlib.`
 - `ring sdma1 timeout` / `ASIC reset failed -22`
 - `snd_hda_intel 0000:01:00.1: CORB reset timeout#2, CORBRP = 65535`
 - `Cache Line Size: 1020 bytes` / `MaxPayload 16384 bytes` on `01:00.1` after S3 resume
-- `Failed to open gpu '/dev/dri/card2'`
+- `Failed to open gpu '/dev/dri/card2': Invalid argument` (blank external Thunderbolt/MiniDP/HDMI monitor)
+- External Thunderbolt / MiniDP display does not auto-wake when AMD dGPU is off (`vgaswitcheroo OFF`)
+- AMD dGPU stuck in `D0` / refuses runtime suspend (`amdgpu_pmops_runtime_checks` `-EBUSY`, `amdgpu_display_crtc_set_config` refcount leak, `SOUND_POWER_SAVE_ON_PRF=0`, or `current_link_speed` wake loop)
+- Severe lag / CPU stuck at `800 MHz` (`798 MHz`) & Intel iGPU at `200 MHz` while AMD GPU is active (**Apple SMC `BD_PROCHOT`** triggered by CPU-only `mbpfan`)
+- MacBook Pro heats up in sleep with lid closed and Thunderbolt monitor connected (`PEG1` wakeup)
 - `MODE_CLOCK_HIGH` (black internal `2880x1800@60Hz` Retina screen on Intel `i915` — fixed by `mbp115-ddi4`)
 
 ---
 
-## Root Causes (Proven via `dmesg`, `lspci -vv -xxx`, and `apple_gmux` debugfs)
+## Root Causes Solved (Proven by `dmesg`, `lspci`, `ftrace`, and Intel Haswell MSRs)
 
-1. **Power-on PCIe readiness race:** When `vgaswitcheroo` powers the dGPU `OFF`, the upstream bridge `0000:00:01.0` reports `lnksta=0x1081` (`DLLLA=0`), and both `0000:01:00.0` (GPU) and `0000:01:00.1` (HDMI audio) return `0xffffffff`. Stock `apple-gmux.c` (`gmux_set_discrete_state`) writes `0x01 → 0x03` to `GMUX_PORT_DISCRETE_POWER` (`0x50`) and returns after the ACPI GPE (~6 ms), **without waiting** for the power rail and PCIe Gen 3 link (**39–55 ms**). `amdgpu_switcheroo_set_state(ON)` calls `pci_set_power_state(D0)` against `0xffffffff`, cascading into the 20 s `atombios` hang, `ring gfx test failed (-110)`, broken `addrlib`, and an `sdma1` reset storm.
-2. **Double-cycle trap:** Re-writing `0x01` to gmux port `0x50` while the dGPU is already alive (`0x03`) **drops it back to `0xffffffff`**.
-3. **S3 `0xffffffff` PCI config corruption on companion HDMI audio (`01:00.1`):** During S3 deep sleep while the dGPU is powered off (`0xffffffff`), `pci_pm_suspend_noirq()` can overwrite `01:00.1`'s `saved_config_space` with `0xffffffff` garbage (`BAR0=0xffffc004`, `Cache Line Size: 1020 bytes` (`0xff`), `DevCtl MaxPayload=16384 / MaxReadReq=16384`, `LnkCtl ExtSynch+`, `ParErr+ / SERR+`). After S3 wake, restoring that garbage causes `snd_hda_intel` `CORB reset timeout#2, CORBRP = 65535`, PCIe `FatalErr+` / `UnsupReq+` on the shared Venus XT die, and **`amdgpu` `ring gfx timeout` (`signaled seq=14, emitted seq=18`) → `GPU Recovery Failed: -110`** on the very first 3D frame.
-   - **Fix inside `apple-gmux-mbp115`:** Caches pristine `pci_saved_state` for both `01:00.0` and `01:00.1` via `pci_store_saved_state()` before the first power-off, and reloads/restores the clean snapshot after S3 (or if corrupted) **before** `amdgpu` and `snd_hda_intel` touch the endpoints.
+1. **Power-on PCIe readiness race (`apple-gmux.c`):** Stock `gmux_set_discrete_state()` writes `0x01 → 0x03` to `GMUX_PORT_DISCRETE_POWER` (`0x50`) and returns after ACPI GPE (~6 ms), while the PCIe Gen 3 link + `01:00.0` + `01:00.1` take **39–55 ms** to appear. `amdgpu` calls `pci_set_power_state(D0)` against `0xffffffff` → 20 s `atombios` hang → broken `card2`. Also re-writing `0x01` while already `0x03` drops power back to `0xffffffff`.
+2. **S3 `0xffffffff` PCI config corruption on companion audio (`01:00.1`):** Entering S3 with dGPU powered off lets `pci_pm_suspend_noirq()` save `0xffffffff` garbage into `01:00.1` (`BAR0=0xffffc004`, `CLS=0xff`, `MaxPayload=16384`, `ExtSynch+`, `ParErr+`). Restoring it after wake triggers `CORBRP=65535`, PCIe `FatalErr+`, and `amdgpu ring gfx timeout`. Fixed by caching pristine `pci_saved_state` for both `01:00.0` and `01:00.1` before first power-off and restoring it before drivers touch the endpoints.
+3. **External displays broken by static `vgaswitcheroo OFF`:** Booting with `echo OFF` stops Mutter from opening `/dev/dri/card2` at login, and synthetic `udev` hacks freeze Wayland. Fixed by `runpm_px=1` (one-shot `kprobe` on `amdgpu_pci_probe` setting `AMD_IS_PX` with zero `amdgpu.ko` recompilation) + `hotplug_wake=1` (catches `GMUX_INTERRUPT_STATUS_HOTPLUG` on ACPI `gpe16` and wakes AMD via `pm_runtime_get_sync()`). Also fixes the `t2linux` `force_igd` bug that flipped `GMUX_PORT_SWITCH_EXTERNAL (0x40)` to `IGD` instead of `DIS`.
+4. **Two upstream `amdgpu.dc=0` runtime PM bugs (Linux 6.7–7.4+):**
+   - `amdgpu_display_crtc_set_config()` leaks `usage_count += 1` when disabling the last CRTC → fixed by a self-adapting `kretprobe` (automatically becomes a no-op once upstream fixes it).
+   - Newly initialized / post-resume / post-S3 disconnected connectors default to `DRM_MODE_DPMS_ON`, causing `amdgpu_pmops_runtime_checks()` to return `-EBUSY` → fixed by `gmux_dpms_sanitize_work_fn` (with `RPM_RESUMING` retry and `system_percpu_wq` on Linux ≥ 6.18).
+5. **Hidden `D3cold` blockers in userspace & TLP:**
+   - TLP `SOUND_POWER_SAVE_ON_PRF=0` pins `01:00.1` audio `active` on AC, blocking `01:00.0` via PCI `devlink` → fixed by `ensure_hda_power_save()` + `SOUND_POWER_SAVE_ON_PRF=1`.
+   - Reading `/sys/bus/pci/devices/0000:01:00.0/current_link_speed` calls `pci_config_pm_runtime_get()`, waking a `D3cold` GPU back to `D0`! Both `mbp-gpu-helper` and `mbp-gpu-sync` guard all sysfs reads when suspended/idle.
+   - `runpm_autosuspend_ms=3000` avoids colliding with `gnome-shell`'s `+2.6 s` GBM teardown bounce.
+6. **Boot/GDM `TakeDevice(/dev/dri/card2)` `-EINVAL` race:** Letting AMD enter `D3cold` on the GDM login screen races with VT-switch on login. `boot-apply` keeps `power/control="on"` through Plymouth/GDM (with a 60 s unattended fallback timer) until `mbp-gpu-sync` calls `session-ready` after the desktop owns `card2`.
+7. **Apple SMC `BD_PROCHOT` (`800 MHz` CPU / `200 MHz` iGPU lag under AMD load):** Proven via Haswell MSRs `0x690` / `0x6B0` / `0x19C` / `0x1B1`: stock CPU-only `mbpfan` locks `applesmc` fans in manual mode at `2160 RPM` while AMD heats `TG0D` (`67°C`), `TG0P` (`59.2°C`), and `Th2H` (`54°C`), tripping Apple SMC's hardware `BD_PROCHOT` failsafe. `mbp-fan-ctl` monitors `coretemp` + `applesmc` GPU/VRM/heatsink diodes (never poking `amdgpu` PCI/hwmon → zero `D3cold` wakes) and ramps smoothly before `TG0P` approaches `59°C`.
 
 > [!CAUTION]
-> **NEVER unbind `snd_hda_intel` (`0000:01:00.1`) while the dGPU is in `D3cold` / `0xffffffff`!**
-> `azx_remove()` enters uninterruptible `D`-sleep trying to runtime-resume a powered-off device, hanging shutdown/reboot until a forced power-off.
+> - **NEVER unbind `snd_hda_intel` (`0000:01:00.1`) while the dGPU is in `D3cold` / `0xffffffff`** — `azx_remove()` hangs shutdown/reboot in uninterruptible `D`-sleep.
+> - **NEVER read `0000:01:00.0/current_link_speed` while `runtime_status != active`** — the kernel wakes the GPU out of `D3cold` on every read.
 
 ---
 
 ## How This Compares to Other 2026 Projects
 
-| Project / Patch Series | Target Hardware | Approach | Key Difference vs `macbookpro11-5-live-gpu-linux` |
+| Project / Patch Series | Target Hardware | Approach | Key Difference vs `macbookpro11-5-live-gpu-linux` `v2.0.0` |
 | --- | --- | --- | --- |
-| **`macbookpro11-5-live-gpu-linux`** (this repo) | `MacBookPro11,5` (`Iris Pro 5200` + `R9 M370X`) | `apple-gmux` PCIe wake-wait + S3 PCI restore fix + `mbp115-ddi4` + `gpu-switcher` (GNOME 50/51) | **Zero-reboot `OFF ↔ ON` (`53 ms` PCI ready, `~1.36 s` full `ON`, `~0.76 s` `OFF`) + full S3 sleep/resume in both `Auto/Off` and `AMD/On` modes**, keeping the internal panel on `i915` |
-| [`0xbb/gpu-switch`](https://github.com/0xbb/gpu-switch) | Dual-GPU Intel MacBook Pros (`11,3`, `11,5`, etc.) | Writes `gpu-power-prefs` EFI NVRAM variable | Next-boot only (requires reboot to switch; writes NVRAM) |
-| [`mangelajo/macbook-linux-fixes`](https://github.com/mangelajo/macbook-linux-fixes) | `MacBookPro11,5` (Fedora, KDE Plasma 6) | `gpu-switch` EFI var + `dgpu-off.service` + sleep fixes + KDE tray widget | Next-boot GPU switching only; dGPU stays off until reboot |
-| [`bbatchelder/macbookpro11-5-intel-efi`](https://github.com/bbatchelder/macbookpro11-5-intel-efi) | `MacBookPro11,5` (`8086:0d26`, `gmux 4.0.20`) | EFI helper switching eDP to Intel & setting 4 lanes (`0x81 → 0x91`) pre-Linux | Boot-time EFI handoff only; does not manage runtime dGPU power cycling |
-| [`onuraksoy3/pop-mbp11-3-dgpu`](https://github.com/onuraksoy3/pop-mbp11-3-dgpu) | `MacBookPro11,3` (`NVIDIA GT 750M`, Pop!_OS COSMIC) | `rEFInd` + `gpu-switch` + patched kernel for `nouveau` on-demand wake | Different generation & GPU stack (`NVIDIA`/`nouveau`, not AMD GCN 1.0 `amdgpu`) |
-| `MacBookPro15,1` `apple-gmux` hybrid series (Andre Eikmeyer / T2) | `MacBookPro15,1` (T2 MMIO `gmux`) | T2 MMIO power-cycle patches for `apple-gmux`, `amdgpu`, `snd_hda_intel` | T2 MMIO hardware; `11,5` uses indexed I/O `gmux` v4.0.20 |
-| Linux commit `5b56ede88031` | `MacBookPro11,5` (`SI` / `R9 M370X`) | `drm/amdgpu: reset SI ASIC on MacBookPros with VRAM at 0` | Addresses S3 resume reset when `amdgpu` handles `SI`; does not fix the `apple-gmux` `vgaswitcheroo OFF → ON` PCIe readiness race (and on `7.4.0-3-cachyos`, sleeping with dGPU `ON` can still hit `-110` unless powered off via `pre-suspend`) |
+| **`macbookpro11-5-live-gpu-linux`** (`v2.0.0`) | `MacBookPro11,5` (`Iris Pro 5200` + `R9 M370X`) | Native `AMDGPU_RUNPM_PX` (`D3cold 0W`) + HPD auto-wake + PCIe wake-wait + S3 PCI restore + `mbp115-ddi4` + `mbp-fan-ctl` + GNOME 50/51 | **True macOS-style zero-reboot hybrid (`D3cold 0W ↔ active D0`), automatic Thunderbolt/MiniDP/HDMI plug-in wake (`~1.5–2 s`), zero-`pkexec` `gpu-run`, clean S3, and SMC `BD_PROCHOT` thermal fix** |
+| [`0xbb/gpu-switch`](https://github.com/0xbb/gpu-switch) | Dual-GPU Intel MacBook Pros | Writes `gpu-power-prefs` EFI NVRAM variable | Next-boot only (requires reboot to switch) |
+| [`mangelajo/macbook-linux-fixes`](https://github.com/mangelajo/macbook-linux-fixes) | `MacBookPro11,5` (Fedora, KDE Plasma 6) | `gpu-switch` EFI var + `dgpu-off.service` + sleep fixes + KDE tray widget | Next-boot switching only; dGPU stays off until reboot |
+| [`bbatchelder/macbookpro11-5-intel-efi`](https://github.com/bbatchelder/macbookpro11-5-intel-efi) | `MacBookPro11,5` | EFI helper switching eDP to Intel & setting 4 lanes (`0x81 → 0x91`) pre-Linux | Boot-time EFI handoff only |
+| Linux commit `5b56ede88031` | `MacBookPro11,5` (`SI` / `R9 M370X`) | `drm/amdgpu: reset SI ASIC on MacBookPros with VRAM at 0` | Does not fix `apple-gmux` PCIe wake race, `AMDGPU_RUNPM_PX`, HPD auto-wake, or `amdgpu.dc=0` runtime PM refcount/DPMS bugs |
 
 ---
 
@@ -75,28 +91,30 @@ If you hit any of these errors in `dmesg` or journal logs on a dual-GPU MacBook 
 
 | Model | GPU Pair | gmux Type | Status |
 | --- | --- | --- | --- |
-| **`MacBookPro11,5`** (Mid 2015 15", `A1398`) | Iris Pro 5200 (`8086:0d26`) + R9 M370X (`1002:6821`) | `indexed` v4.0.20 | **Verified working** on Core `i7-4870HQ` (`Linux 7.4.0-3-cachyos`, BIOS `489.0.0.0.0`, Mesa `26.3.3`, GNOME `51.2`); same GPU/gmux board as the BTO `i7-4980HQ` variant |
-| `MacBookPro10,1` / `11,3` | Intel HD 4000 / Iris Pro + NVIDIA GT 650M / 750M | `indexed` | **Untested** — help wanted (run `probe-gmux-power.sh --report`) |
-| `MacBookPro13,3` / `14,3` | Intel HD 530 / 630 + AMD Radeon Pro 450–560 | `indexed` | **Untested** — help wanted (run `probe-gmux-power.sh --report`) |
+| **`MacBookPro11,5`** (Mid 2015 15", `A1398`) | Iris Pro 5200 (`8086:0d26`) + R9 M370X (`1002:6821`) | `indexed` v4.0.20 | **Verified working** on Core `i7-4870HQ` (`Linux 7.4.0-3-cachyos`, BIOS `489.0.0.0.0`, Mesa `26.3.3`, GNOME `51.2`); same logic board/GPU/gmux as BTO `i7-4980HQ` |
+| `MacBookPro10,1` / `11,3` | Intel HD 4000 / Iris Pro + NVIDIA GT 650M / 750M | `indexed` | **Untested** — help wanted (`probe-gmux-power.sh --report`) |
+| `MacBookPro13,3` / `14,3` | Intel HD 530 / 630 + AMD Radeon Pro 450–560 | `indexed` | **Untested** — help wanted (`probe-gmux-power.sh --report`) |
 | `MacBookPro15,1+` (T2) | Intel UHD 630 + AMD Radeon Pro | `T2` MMIO | **Out of scope** — see [t2linux](https://github.com/t2linux/linux-t2-patches) |
 | Apple Silicon (`M1`+) | Unified SoC | None | **Not applicable** |
 
-Reference test system stack: **Intel Core i7-4870HQ** *(2.5 GHz standard dual-GPU `MacBookPro11,5`; the 2.8 GHz BTO Core `i7-4980HQ` variant shares the exact same logic board, Iris Pro 5200, R9 M370X, and `gmux` v4.0.20)*, 16 GB RAM, `apple_gmux` I/O `0x0700–0x07fe`, fallback kernel `linux-cachyos-lts 6.18.68-1`, `LIBVA_DRIVER_NAME=i965`, cmdline `apple_gmux.force_igd=1 intel_iommu=off amdgpu.dc=0`, initramfs `MODULES=(apple-gmux mbp115_ddi4 i915)` + `softdep i915 pre: apple-gmux mbp115_ddi4`.
+Reference stack: **Intel Core i7-4870HQ** *(identical board to BTO `i7-4980HQ`)*, 16 GB RAM, `apple_gmux` I/O `0x0700–0x07fe`, fallback kernel `linux-cachyos-lts 6.18.68-1`, `LIBVA_DRIVER_NAME=i965`, cmdline `apple_gmux.force_igd=1 intel_iommu=off amdgpu.dc=0`, initramfs `MODULES=(apple-gmux mbp115_ddi4 i915)` + `softdep i915 pre: apple-gmux mbp115_ddi4`.
 
 ---
 
 ## Repository Layout
 
-- **`patches/0001-apple-gmux-wait-dgpu-pci-ready.patch`** — Minimal DMI-guarded kernel fix (split for upstream submission to `platform-driver-x86@vger.kernel.org`).
+- **`patches/0001-apple-gmux-wait-dgpu-pci-ready.patch`** — Minimal upstream-submittable DMI-guarded PCIe wake-wait + S3 PCI restore fix (`platform-driver-x86@vger.kernel.org`).
 - **`patches/0002-apple-gmux-force-igd.patch`** — Optional `force_igd` + `vga_set_default_device()` patch (credits `t2linux/linux-t2-patches`).
-- **`dkms/apple-gmux-mbp115/`** — DKMS module matching `0001` + `0002` byte-for-byte, with auto-detected `clang LLVM=1` support.
-- **`dkms/mbp115-ddi4/`** — DKMS early `DDI_A_4_LANES` workaround (`0x64000` bit 4) preventing the black `2880x1800@60Hz` Retina screen before `i915` loads.
-- **`tools/probe-gmux-power.sh`** — Safe universal timing probe (auto-detects dGPU BDF/bridge/audio, zero driver unbinds) with anonymized **`--report`** mode.
+- **`patches/0003-apple-gmux-runpm-px-hotplug-wake.patch`** — Native `AMDGPU_RUNPM_PX` (`D3cold 0W`), hardware HPD auto-wake, `amdgpu.dc=0` refcount/DPMS guards, and `force_igd` external mux fix (`0001 + 0002 + 0003` matches `dkms/apple-gmux-mbp115/apple-gmux.c` byte-for-byte).
+- **`dkms/apple-gmux-mbp115/`** — DKMS v2.0 module (`AUTOINSTALL="yes"`, auto-detected `clang LLVM=1`).
+- **`dkms/mbp115-ddi4/`** — DKMS early `DDI_A_4_LANES` workaround (`0x64000` bit 4) for `MODE_CLOCK_HIGH`.
+- **`tools/probe-gmux-power.sh`** — Safe universal timing probe (zero driver unbinds) with anonymized `--report` mode.
 - **`gpu-switcher/`** — Portable user + root live switcher stack:
-  - `mbp-gpu-helper` (v3, `flock`, atomic JSON, dynamic PCI/DRM/AC discovery)
-  - `mbp-gpu-sync` (event-driven daemon, `<1 ms` local `refresh`, 0 `pkexec` spam)
-  - `gpu-run` (wakes dGPU live for one command, leaves `LIBVA_DRIVER_NAME` intact)
-  - `dgpu` CLI (`status|on|off|auto|integrated|discrete|check-displays|run`)
+  - `helper/mbp-gpu-helper` (v4, `AMDGPU_RUNPM_PX` + GDM grace + classic fallback, dynamic PCI/DRM/AC/audio discovery)
+  - `bin/mbp-gpu-sync` (event-driven daemon, `AF_NETLINK` `GMUX_EVENT=HOTPLUG`/`POWER`, `<1 ms` local refresh, 0 `pkexec` spam)
+  - `bin/gpu-run` (zero-`pkexec` native runtime-PM wake for one command)
+  - `bin/dgpu` CLI (`status|on|off|auto|integrated|discrete|check-displays|run`)
+  - `fan-ctl/mbp-fan-ctl` + `mbp-fan-ctl.service` (optional GPU + VRM + CPU aware fan controller preventing SMC `BD_PROCHOT`)
   - Polkit policy + single-user rule template + systemd units + optional sleep hook
   - GNOME 50/51 Quick Settings extension (`gpu-switcher@mbp115-live-gpu`)
 - **`skills/macbook-gpu-port/SKILL.md`** — Installable **AI-agent skill** (plus `AGENTS.md`, `CLAUDE.md`, `llms.txt`).
@@ -111,32 +129,40 @@ sudo bash tools/probe-gmux-power.sh --report --power-off-after
 ```
 
 ### 2. Optional: Fix Black Screen on Intel (`MODE_CLOCK_HIGH`)
-If booting with `force_igd=1` gives a black internal Retina panel on your kernel:
+If booting with `force_igd=1` gives a black internal Retina panel:
 ```bash
 sudo bash tools/install-ddi4-dkms.sh
 ```
 Add `softdep i915 pre: apple-gmux mbp115_ddi4` in `/etc/modprobe.d/mbp115-gpu.conf`, include `apple-gmux mbp115_ddi4 i915` in your initramfs, and rebuild initramfs.
 
-### 3. Install the Live Switch Fix (`apple-gmux-mbp115` DKMS)
-Make sure kernel headers are installed **and** a fallback kernel exists in your bootloader menu:
+### 3. Install `apple-gmux-mbp115` DKMS (`v2.0`)
+Make sure kernel headers are installed **and** a stock fallback kernel exists in your bootloader menu:
 ```bash
 sudo bash tools/install-gmux-dkms.sh
 ```
-> **Note for non-Arch/CachyOS distros:** `dkms/apple-gmux-mbp115/apple-gmux.c` is based on Linux `7.4`. On significantly older/newer kernels, apply `patches/0001-apple-gmux-wait-dgpu-pci-ready.patch` (and optionally `0002`) to your own kernel's `apple-gmux.c`. Also, if R9 M370X (GCN 1.0 `SI`) binds to `radeon` instead of `amdgpu`, add `radeon.si_support=0 amdgpu.si_support=1` to your kernel cmdline.
+*(Upgrading from `v1.0` is automatic. On distros where R9 M370X binds to `radeon`, add `radeon.si_support=0 amdgpu.si_support=1` to your kernel cmdline. On kernels far from Linux 7.4, apply `patches/0001`–`0003` against your kernel's `apple-gmux.c`.)*
 
-Reboot and verify live wake:
+### 4. Install the Live Switcher Stack, Sleep Hook & Optional Fan Controller
 ```bash
-sudo sh -c 'echo ON > /sys/kernel/debug/vgaswitcheroo/switch && dmesg | grep gmux-wait | tail -n 5'
-sudo sh -c 'echo OFF > /sys/kernel/debug/vgaswitcheroo/switch'
+# Recommended on MacBookPro11,5 (adds S3 sleep hook + GPU/VRM-aware mbp-fan-ctl):
+sudo bash gpu-switcher/install.sh --with-sleep-hook --with-fan-ctl
 ```
-
-### 4. Install the Live Switcher Stack + GNOME 50/51 Extension (Optional)
-```bash
-sudo bash gpu-switcher/install.sh              # add --with-sleep-hook if S3 resume wakes dGPU
-```
-On GNOME Wayland, log out & back in once, then enable:
+On GNOME Wayland, log out & back in once (or reboot to load the new DKMS module), then enable:
 ```bash
 gnome-extensions enable gpu-switcher@mbp115-live-gpu
+```
+
+### 5. Recommended Companion Settings (TLP, Sleep & External Monitors)
+- **If you use TLP:** set `SOUND_POWER_SAVE_ON_PRF=1` (matching `BAL`/`SAV`) and `RUNTIME_PM_DENYLIST="01:00.0 01:00.1"` in `/etc/tlp.d/` so `01:00.1` audio never blocks `01:00.0` `D3cold` on AC.
+- **Prevent closed-lid heating with Thunderbolt monitors:** disable `PEG1` (Thunderbolt 2 NHI), `PEG0`, `RP03`, `RP04`, `XHC1`, and `ARPT` in `/proc/acpi/wakeup` (keeping `LID0` and `EC`), and allow clamshell mode only when **both** external display and AC power are connected.
+- **High-refresh DisplayPort 1.2 monitors:** Thunderbolt 2 / MiniDP on R9 M370X is DP 1.2 (HBR2, `720.00 MHz` / `17.28 Gbps` ceiling), supporting up to `2560×1440 @ 165 Hz` (`699.5 MHz`) natively; `180 Hz` (`720.2 MHz`) exceeds DP 1.2 hardware limits.
+
+### Verify After Reboot
+```bash
+cat /sys/bus/pci/devices/0000:01:00.0/power_state /sys/bus/pci/devices/0000:01:00.0/power/runtime_status
+# Expected when idle in Auto: D3cold / suspended (0W)
+gpu-run glxinfo -B | grep -E 'Device:|Video memory:|OpenGL version'
+dmesg | grep -E 'gmux-(wait|runpm|hotplug)' | tail -n 15
 ```
 
 ### Rollback Anytime
@@ -148,18 +174,10 @@ sudo bash tools/rollback-ddi4-dkms.sh
 
 ---
 
-## S3 Suspend & Resume Behavior (Both `Auto/Off` and `AMD/On` Verified!)
-
-- **dGPU `Off` (`auto` / `integrated`) across S3 sleep:** Verified clean on `MacBookPro11,5` (`~0.01–0.08%/h` drain in S3 `deep`). On subsequent wake to `AMD`, `apple-gmux-mbp115` waits `53 ms`, reloads/restores the pristine PCI config state for `01:00.0` and `01:00.1` (`Cache Line Size: 256 bytes`, `ParErr-`, `SERR-`, `BAR0=0xb0c60000`), **zero `CORB reset timeout`**, and `glxinfo -B` runs OpenGL 4.6 ACO (`2048MB`) cleanly.
-- **dGPU `On` (`discrete`) across S3 sleep:** With `gpu-switcher/install.sh --with-sleep-hook` (`/usr/lib/systemd/system-sleep/mbp-gpu-switcher`), `mbp-gpu-helper pre-suspend` powers the dGPU `OFF` cleanly before S3 (avoiding `amdgpu pci_pm_resume() -> ring gfx test failed (-110)`), and `resume-apply` wakes it cleanly after resume via `apple-gmux-mbp115` (`53 ms` PCI ready, pristine `01:00.0` / `01:00.1` restored, `UVD` + `VCE` OK, **zero `CORB` / `ring gfx` errors**, `glxinfo -B` OpenGL 4.6 ACO `2048MB`, `IRQ 68: 147 → 204`, clean switch back to `auto` / `0W`).
-
----
-
 ## Known Benign Quirks (`MacBookPro11,5`, `amdgpu.dc=0`)
 - `gpu_busy_percent` returns `Operation not supported` under `amdgpu.dc=0` — the extension displays temperature (`°C`), VRAM (`used/total MB`), `sclk` (`MHz`), DPM level, external displays, and active apps instead.
-- A known upstream `WARNING: amdgpu_irq_put` in `dce_v6_0_hw_fini` may appear on `ON → OFF`; it is harmless and does not affect stability or subsequent wakes.
-- After S3 resume, `sysfs power_state` can briefly read `D0` while the card is actually powered off — `mbp-gpu-helper` and `mbp-gpu-sync` check `vgaswitcheroo != off` **and** `power_state == D0` **and** `current_link_speed != Unknown`.
-- Out-of-tree DKMS modules print a `tainting kernel` / signature warning if not MOK-signed; harmless with Secure Boot disabled.
+- A known upstream `WARNING: amdgpu_irq_put` in `dce_v6_0_hw_fini` (unused `AMDGPU_HPD_5`) appears in `dmesg` on `runtime_suspend` / S3 suspend; it is completely harmless.
+- Out-of-tree DKMS modules print an unsigned/taint notice if not MOK-signed; harmless with Secure Boot disabled.
 
 ---
 
@@ -171,8 +189,8 @@ sudo bash tools/probe-gmux-power.sh --report --power-off-after
 ```
 
 **Using an AI coding agent** (Antigravity, OpenCode, Claude Code, Codex, Cursor)?
-- Point it at this repo — it automatically picks up [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md).
-- Or copy [`skills/macbook-gpu-port/SKILL.md`](skills/macbook-gpu-port/SKILL.md) into your agent's skills directory and ask:
+- Point it at this repo — it automatically reads [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md).
+- Or install [`skills/macbook-gpu-port/SKILL.md`](skills/macbook-gpu-port/SKILL.md) and ask:
   > *"Use `macbook-gpu-port` to safely measure my MacBook Pro's `gmux` wake timing and help me draft a hardware report or minimal PR."*
 
 PRs and Issues are reviewed **in batches roughly every 1–3 months** — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
@@ -182,14 +200,7 @@ PRs and Issues are reviewed **in batches roughly every 1–3 months** — see [`
 ## Credits & License
 Licensed under **`GPL-2.0-only`** — see [`LICENSE`](LICENSE).
 
-This project builds on upstream Linux `apple-gmux.c` and community patches by:
-- **Seth Forshee** (Canonical Ltd.)
-- **Andreas Heider**
-- **Lukas Wunner**
-- **Orlando Chamberlain** / [`t2linux/linux-t2-patches`](https://github.com/t2linux/linux-t2-patches) (`2009-apple-gmux-allow-switching-to-igpu-at-probe.patch`)
-- **Kerem Karabay** (upstream `apple-gmux` / T2 MMIO work)
-
-See [`patches/README.md`](patches/README.md) for how to help submit `0001-apple-gmux-wait-dgpu-pci-ready.patch` to `platform-driver-x86@vger.kernel.org`.
+Builds on upstream Linux `apple-gmux.c` and community work by **Seth Forshee** (Canonical Ltd.), **Andreas Heider**, **Lukas Wunner**, **Orlando Chamberlain** / [`t2linux/linux-t2-patches`](https://github.com/t2linux/linux-t2-patches), and **Kerem Karabay**. See [`patches/README.md`](patches/README.md) for upstream submission notes (`platform-driver-x86@vger.kernel.org`).
 
 ## Support (Optional)
-No donation link is enabled yet (see the commented template in [`.github/FUNDING.yml`](.github/FUNDING.yml)). If this project saves you hours, a star or an anonymized hardware report from another MacBook Pro helps the most! Any future optional tips are strictly gratitude — never a support SLA.
+No donation link is enabled yet (see [`.github/FUNDING.yml`](.github/FUNDING.yml)). A star or an anonymized hardware report from another MacBook Pro helps the most!

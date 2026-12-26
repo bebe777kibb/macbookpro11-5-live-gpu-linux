@@ -20,10 +20,21 @@
 #include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
+#include <linux/kprobes.h>
+#include <linux/workqueue.h>
 #include <linux/dmi.h>
+#include <linux/version.h>
 #include <linux/vga_switcheroo.h>
 #include <linux/vgaarb.h>
 #include <linux/debugfs.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_device.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_mode_object.h>
+#include <drm/drm_modeset_lock.h>
+#include <drm/drm_probe_helper.h>
 #include <acpi/video.h>
 #include <asm/io.h>
 
@@ -59,6 +70,7 @@
 struct apple_gmux_config;
 
 struct apple_gmux_data {
+	struct pnp_dev *pnp;
 	u8 __iomem *iomem_base;
 	unsigned long iostart;
 	unsigned long iolen;
@@ -82,6 +94,13 @@ struct apple_gmux_data {
 	struct pci_saved_state *aud_saved_state;
 	bool s3_resumed;
 
+	/* External display hotplug wake (DynOff -> DynPwr) */
+	struct work_struct hotplug_work;
+	struct work_struct power_uevent_work;
+	atomic_t in_power_switch;
+	unsigned long last_power_change_jiffies;
+	u8 last_hotplug_status;
+
 	/* debugfs data */
 	u8 selected_port;
 	struct dentry *debug_dentry;
@@ -92,6 +111,18 @@ static struct apple_gmux_data *apple_gmux_data;
 static bool force_igd;
 module_param(force_igd, bool, 0444);
 MODULE_PARM_DESC(force_igd, "Switch gpu to igd on module load. Make sure that you have apple-set-os set up and the iGPU is in `lspci -s 00:02.0`. (default: false) (bool)");
+
+static bool runpm_px = true;
+module_param(runpm_px, bool, 0444);
+MODULE_PARM_DESC(runpm_px, "Enable native amdgpu vga_switcheroo runtime PM (DynOff/DynPwr) on quirked MacBook Pros without recompiling amdgpu (default: true)");
+
+static bool hotplug_wake = true;
+module_param(hotplug_wake, bool, 0644);
+MODULE_PARM_DESC(hotplug_wake, "Wake runtime-suspended dGPU automatically on gmux external display hotplug interrupt (default: true)");
+
+static int runpm_autosuspend_ms = 3000;
+module_param(runpm_autosuspend_ms, int, 0644);
+MODULE_PARM_DESC(runpm_autosuspend_ms, "Runtime PM autosuspend delay in ms applied to quirked dGPU on amdgpu load/resume (-1 keeps driver default 5000 ms; default: 3000)");
 
 struct apple_gmux_config {
 	u8 (*read8)(struct apple_gmux_data *gmux_data, int port);
@@ -753,15 +784,27 @@ static bool gmux_dgpu_is_already_up(struct apple_gmux_data *gmux_data,
 	return up;
 }
 
+#if IS_ENABLED(CONFIG_KPROBES) && defined(CONFIG_X86_64)
+static void gmux_schedule_dpms_sanitize(unsigned int delay_ms);
+static void gmux_on_s3_resume(void);
+#else
+static inline void gmux_schedule_dpms_sanitize(unsigned int delay_ms) {}
+static inline void gmux_on_s3_resume(void) {}
+#endif
+
 static int gmux_set_discrete_state(struct apple_gmux_data *gmux_data,
 				   enum vga_switcheroo_state state)
 {
 	const struct gmux_dgpu_wait_quirk *wait_q = gmux_get_dgpu_wait_quirk();
 
+	atomic_inc(&gmux_data->in_power_switch);
+
 	if (state == VGA_SWITCHEROO_ON) {
 		/* Avoid dropping power with 0x01 if dGPU is already alive on PCIe */
 		if (wait_q && gmux_dgpu_is_already_up(gmux_data, wait_q)) {
 			gmux_data->power_state = state;
+			gmux_data->last_power_change_jiffies = jiffies;
+			atomic_dec(&gmux_data->in_power_switch);
 			pr_info("gmux-wait: dGPU already up, skipping 0x01 cycle\n");
 			return 0;
 		}
@@ -785,10 +828,549 @@ static int gmux_set_discrete_state(struct apple_gmux_data *gmux_data,
 						       msecs_to_jiffies(200)))
 		pr_warn("Timeout waiting for gmux switch to complete\n");
 
-	if (state == VGA_SWITCHEROO_ON && wait_q)
+	if (state == VGA_SWITCHEROO_ON && wait_q) {
 		gmux_wait_dgpu_pci_ready(gmux_data, wait_q);
+		gmux_schedule_dpms_sanitize(1200);
+	}
+
+	gmux_data->last_power_change_jiffies = jiffies;
+	atomic_dec(&gmux_data->in_power_switch);
+	schedule_work(&gmux_data->power_uevent_work);
 
 	return 0;
+}
+
+#if IS_ENABLED(CONFIG_KPROBES) && defined(CONFIG_X86_64)
+/*
+ * Stable AMD_IS_PX flag from drivers/gpu/drm/amd/amdgpu/amdgpu_drv.h.
+ * Setting AMD_IS_PX on the quirked Apple dGPU during amdgpu_pci_probe() causes
+ * stock amdgpu.ko to natively register vga_switcheroo_init_domain_pm_ops() and
+ * AMDGPU_RUNPM_PX (DynOff <-> DynPwr) with zero amdgpu recompilation.
+ */
+#define GMUX_AMD_IS_PX_FLAG	0x00040000UL
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+#define GMUX_SYSTEM_WQ	system_percpu_wq
+#else
+#define GMUX_SYSTEM_WQ	system_wq
+#endif
+
+static struct pci_device_id gmux_px_pci_id;
+static bool gmux_px_kp_armed;
+static bool gmux_px_applied;
+static bool gmux_autosuspend_tuned;
+static bool gmux_disp_krp_armed;
+static bool gmux_disp_ref_held;
+static DEFINE_SPINLOCK(gmux_disp_ref_lock);
+static bool gmux_mod_nb_registered;
+static unsigned long gmux_px_old_flags;
+static unsigned long gmux_px_new_flags;
+
+static void gmux_dpms_sanitize_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(gmux_dpms_sanitize_work, gmux_dpms_sanitize_work_fn);
+
+static void gmux_schedule_dpms_sanitize(unsigned int delay_ms)
+{
+	if (gmux_px_applied)
+		mod_delayed_work(GMUX_SYSTEM_WQ, &gmux_dpms_sanitize_work,
+				 msecs_to_jiffies(delay_ms));
+}
+
+static void gmux_on_s3_resume(void)
+{
+	gmux_autosuspend_tuned = false;
+	gmux_schedule_dpms_sanitize(1500);
+}
+
+static void gmux_dpms_sanitize_work_fn(struct work_struct *work)
+{
+	const struct gmux_dgpu_wait_quirk *q = gmux_get_dgpu_wait_quirk();
+	struct pci_dev *dgpu;
+	struct drm_device *ddev;
+	struct drm_connector *conn;
+	struct drm_connector_list_iter iter;
+	unsigned int fixed = 0;
+	int rpm_ret;
+
+	if (!q)
+		return;
+
+	dgpu = pci_get_domain_bus_and_slot(0, q->bus, PCI_DEVFN(q->slot, q->fn));
+	if (!dgpu)
+		return;
+
+	if (!dgpu->driver || !pm_runtime_enabled(&dgpu->dev)) {
+		pci_dev_put(dgpu);
+		return;
+	}
+
+	/*
+	 * If amdgpu is still inside amdgpu_pmops_runtime_resume() (RPM_RESUMING),
+	 * pm_runtime_get_if_active() would return 0 and silently skip sanitization,
+	 * leaving disconnected connectors at DPMS=On and blocking DynOff forever.
+	 * Re-arm briefly until RPM_ACTIVE is reached.
+	 */
+	if (dgpu->dev.power.runtime_status == RPM_RESUMING) {
+		gmux_schedule_dpms_sanitize(300);
+		pci_dev_put(dgpu);
+		return;
+	}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
+	rpm_ret = pm_runtime_get_if_active(&dgpu->dev);
+#else
+	rpm_ret = pm_runtime_get_if_active(&dgpu->dev, false);
+#endif
+	if (rpm_ret <= 0) {
+		pci_dev_put(dgpu);
+		return;
+	}
+
+	if (!gmux_autosuspend_tuned && runpm_autosuspend_ms >= 0) {
+		pm_runtime_set_autosuspend_delay(&dgpu->dev, runpm_autosuspend_ms);
+		gmux_autosuspend_tuned = true;
+		pr_info("gmux-runpm: set dGPU autosuspend_delay_ms=%d\n",
+			runpm_autosuspend_ms);
+	}
+
+	/*
+	 * Under legacy amdgpu.dc=0, newly initialized disconnected connectors
+	 * default to conn->dpms == DRM_MODE_DPMS_ON (0), while
+	 * amdgpu_pmops_runtime_checks() returns -EBUSY if ANY connector has
+	 * dpms == DRM_MODE_DPMS_ON (even when disconnected with no encoder).
+	 * Flip idle disconnected connectors to DRM_MODE_DPMS_OFF so runtime PM
+	 * can enter DynOff (0W).
+	 */
+	ddev = pci_get_drvdata(dgpu);
+	if (ddev && ddev->dev == &dgpu->dev && !drm_drv_uses_atomic_modeset(ddev)) {
+		mutex_lock(&ddev->mode_config.mutex);
+		drm_modeset_lock(&ddev->mode_config.connection_mutex, NULL);
+		drm_connector_list_iter_begin(ddev, &iter);
+		drm_for_each_connector_iter(conn, &iter) {
+			if (conn->status != connector_status_connected &&
+			    !conn->encoder &&
+			    conn->dpms == DRM_MODE_DPMS_ON) {
+				conn->dpms = DRM_MODE_DPMS_OFF;
+				if (ddev->mode_config.dpms_property)
+					drm_object_property_set_value(
+						&conn->base,
+						ddev->mode_config.dpms_property,
+						DRM_MODE_DPMS_OFF);
+				fixed++;
+			}
+		}
+		drm_connector_list_iter_end(&iter);
+		drm_modeset_unlock(&ddev->mode_config.connection_mutex);
+		mutex_unlock(&ddev->mode_config.mutex);
+
+		if (fixed)
+			pr_info("gmux-runpm: set DPMS=Off on %u idle disconnected dGPU connector(s)\n",
+				fixed);
+	}
+
+	/* Do not push last_busy forward: sanitizing idle connectors is not GPU work. */
+	pm_runtime_put_autosuspend(&dgpu->dev);
+	pci_dev_put(dgpu);
+}
+
+struct gmux_disp_probe_data {
+	struct drm_device *ddev;
+	int cnt_before;
+};
+
+static int gmux_amdgpu_probe_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	const struct gmux_dgpu_wait_quirk *q = gmux_get_dgpu_wait_quirk();
+	struct pci_dev *pdev = (struct pci_dev *)regs->di;
+	const struct pci_device_id *ent = (const struct pci_device_id *)regs->si;
+
+	if (!q || !pdev || !ent || !pdev->bus)
+		return 0;
+	if (pdev->bus->number != q->bus ||
+	    pdev->devfn != PCI_DEVFN(q->slot, q->fn) ||
+	    (q->vendor && pdev->vendor != q->vendor))
+		return 0;
+	if (ent->driver_data & GMUX_AMD_IS_PX_FLAG)
+		return 0;
+
+	gmux_px_pci_id = *ent;
+	gmux_px_old_flags = ent->driver_data;
+	gmux_px_pci_id.driver_data = ent->driver_data | GMUX_AMD_IS_PX_FLAG;
+	gmux_px_new_flags = gmux_px_pci_id.driver_data;
+	regs->si = (unsigned long)&gmux_px_pci_id;
+	gmux_px_applied = true;
+	return 0;
+}
+
+static int gmux_disp_set_config_entry(struct kretprobe_instance *ri,
+				      struct pt_regs *regs)
+{
+	const struct gmux_dgpu_wait_quirk *q = gmux_get_dgpu_wait_quirk();
+	struct drm_mode_set *set = (struct drm_mode_set *)regs->di;
+	struct gmux_disp_probe_data *data = (struct gmux_disp_probe_data *)ri->data;
+	struct drm_device *ddev;
+	struct pci_dev *pdev;
+
+	if (!q || !set || !set->crtc || !set->crtc->dev || !set->crtc->dev->dev)
+		return 1;
+
+	ddev = set->crtc->dev;
+	if (!dev_is_pci(ddev->dev))
+		return 1;
+	pdev = to_pci_dev(ddev->dev);
+	if (!pdev->bus ||
+	    pdev->bus->number != q->bus ||
+	    pdev->devfn != PCI_DEVFN(q->slot, q->fn) ||
+	    (q->vendor && pdev->vendor != q->vendor))
+		return 1;
+
+	data->ddev = ddev;
+	data->cnt_before = atomic_read(&ddev->dev->power.usage_count);
+	return 0;
+}
+
+static int gmux_disp_set_config_ret(struct kretprobe_instance *ri,
+				    struct pt_regs *regs)
+{
+	struct gmux_disp_probe_data *data = (struct gmux_disp_probe_data *)ri->data;
+	struct drm_device *ddev = data->ddev;
+	struct drm_crtc *crtc;
+	unsigned long flags;
+	bool active = false;
+	int cnt_after;
+
+	if (!ddev || !ddev->dev)
+		return 0;
+
+	drm_for_each_crtc(crtc, ddev) {
+		if (crtc->enabled) {
+			active = true;
+			break;
+		}
+	}
+
+	cnt_after = atomic_read(&ddev->dev->power.usage_count);
+
+	spin_lock_irqsave(&gmux_disp_ref_lock, flags);
+	if (active) {
+		gmux_disp_ref_held = true;
+	} else if (gmux_disp_ref_held) {
+		gmux_disp_ref_held = false;
+		/*
+		 * Upstream amdgpu_display_crtc_set_config() (amdgpu.dc=0, Linux 6.7-7.4+)
+		 * clears have_disp_power_ref when the last CRTC disables without dropping
+		 * the held display runtime PM ref (only drops its own entry get_sync ref),
+		 * leaking usage_count += 1 forever and blocking DynOff.
+		 * Self-adapts: on fixed kernels cnt_after < cnt_before, so this is a no-op.
+		 */
+		if (cnt_after >= data->cnt_before && cnt_after > 0) {
+			spin_unlock_irqrestore(&gmux_disp_ref_lock, flags);
+			pm_runtime_mark_last_busy(ddev->dev);
+			pm_runtime_put_autosuspend(ddev->dev);
+			gmux_schedule_dpms_sanitize(100);
+			pr_info("gmux-runpm: released leaked amdgpu_display_crtc_set_config PM ref (cnt %d -> %d)\n",
+				cnt_after, atomic_read(&ddev->dev->power.usage_count));
+			return 0;
+		}
+		spin_unlock_irqrestore(&gmux_disp_ref_lock, flags);
+		gmux_schedule_dpms_sanitize(100);
+		return 0;
+	}
+	spin_unlock_irqrestore(&gmux_disp_ref_lock, flags);
+	return 0;
+}
+
+static struct kprobe gmux_amdgpu_kp = {
+	.symbol_name = "amdgpu_pci_probe",
+	.pre_handler = gmux_amdgpu_probe_pre,
+};
+
+static struct kretprobe gmux_disp_krp = {
+	.kp.symbol_name = "amdgpu_display_crtc_set_config",
+	.entry_handler = gmux_disp_set_config_entry,
+	.handler = gmux_disp_set_config_ret,
+	.data_size = sizeof(struct gmux_disp_probe_data),
+	.maxactive = 8,
+};
+
+static void gmux_amdgpu_kp_arm(void)
+{
+	int ret;
+
+	if (gmux_px_kp_armed)
+		return;
+	gmux_amdgpu_kp.addr = NULL;
+	ret = register_kprobe(&gmux_amdgpu_kp);
+	if (!ret) {
+		gmux_px_kp_armed = true;
+		pr_info("gmux-runpm: armed AMD_IS_PX probe hook for amdgpu\n");
+	} else {
+		pr_warn("gmux-runpm: failed to arm amdgpu_pci_probe kprobe (%d)\n", ret);
+	}
+}
+
+static void gmux_amdgpu_kp_disarm(void)
+{
+	if (!gmux_px_kp_armed)
+		return;
+	unregister_kprobe(&gmux_amdgpu_kp);
+	gmux_px_kp_armed = false;
+}
+
+static void gmux_disp_krp_arm(void)
+{
+	int ret;
+
+	if (gmux_disp_krp_armed)
+		return;
+	gmux_disp_krp.kp.addr = NULL;
+	ret = register_kretprobe(&gmux_disp_krp);
+	if (!ret) {
+		gmux_disp_krp_armed = true;
+		pr_info("gmux-runpm: armed amdgpu_display_crtc_set_config PM refcount guard\n");
+	} else {
+		pr_warn("gmux-runpm: failed to arm amdgpu_display_crtc_set_config kretprobe (%d)\n", ret);
+	}
+}
+
+static void gmux_disp_krp_disarm(void)
+{
+	unsigned long flags;
+
+	if (!gmux_disp_krp_armed)
+		return;
+	unregister_kretprobe(&gmux_disp_krp);
+	gmux_disp_krp_armed = false;
+	spin_lock_irqsave(&gmux_disp_ref_lock, flags);
+	gmux_disp_ref_held = false;
+	spin_unlock_irqrestore(&gmux_disp_ref_lock, flags);
+}
+
+static int gmux_amdgpu_mod_notify(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	struct module *mod = data;
+
+	if (!mod || strcmp(mod->name, "amdgpu") != 0)
+		return NOTIFY_DONE;
+
+	if (action == MODULE_STATE_COMING) {
+		gmux_px_applied = false;
+		gmux_autosuspend_tuned = false;
+		gmux_amdgpu_kp_arm();
+		gmux_disp_krp_arm();
+	} else if (action == MODULE_STATE_LIVE) {
+		if (gmux_px_applied) {
+			pr_info("gmux-runpm: enabled AMD_IS_PX runtime PM (DynOff/DynPwr), flags 0x%lx -> 0x%lx\n",
+				gmux_px_old_flags, gmux_px_new_flags);
+			gmux_amdgpu_kp_disarm();
+			gmux_schedule_dpms_sanitize(300);
+		} else {
+			gmux_disp_krp_disarm();
+		}
+	} else if (action == MODULE_STATE_GOING) {
+		cancel_delayed_work_sync(&gmux_dpms_sanitize_work);
+		gmux_amdgpu_kp_disarm();
+		gmux_disp_krp_disarm();
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block gmux_amdgpu_mod_nb = {
+	.notifier_call = gmux_amdgpu_mod_notify,
+	.priority = -100, /* run after kprobes/ftrace module setup */
+};
+
+static void gmux_runpm_hook_init(void)
+{
+	if (!runpm_px || !gmux_get_dgpu_wait_quirk())
+		return;
+	if (!register_module_notifier(&gmux_amdgpu_mod_nb))
+		gmux_mod_nb_registered = true;
+}
+
+static void gmux_runpm_hook_fini(void)
+{
+	if (gmux_mod_nb_registered) {
+		unregister_module_notifier(&gmux_amdgpu_mod_nb);
+		gmux_mod_nb_registered = false;
+	}
+	cancel_delayed_work_sync(&gmux_dpms_sanitize_work);
+	gmux_amdgpu_kp_disarm();
+	gmux_disp_krp_disarm();
+}
+#else
+static inline void gmux_runpm_hook_init(void) {}
+static inline void gmux_runpm_hook_fini(void) {}
+#endif
+
+static void gmux_power_uevent_work_fn(struct work_struct *work)
+{
+	struct apple_gmux_data *gmux_data =
+		container_of(work, struct apple_gmux_data, power_uevent_work);
+	char *envp[] = {
+		"GMUX_EVENT=POWER",
+		gmux_data->power_state == VGA_SWITCHEROO_ON ?
+			"GMUX_POWER=ON" : "GMUX_POWER=OFF",
+		NULL,
+	};
+
+	if (gmux_data->pnp)
+		kobject_uevent_env(&gmux_data->pnp->dev.kobj, KOBJ_CHANGE, envp);
+}
+
+static bool gmux_dgpu_has_ext_connected(struct drm_device *ddev)
+{
+	struct drm_connector *conn;
+	struct drm_connector_list_iter iter;
+	bool found = false;
+
+	mutex_lock(&ddev->mode_config.mutex);
+	drm_connector_list_iter_begin(ddev, &iter);
+	drm_for_each_connector_iter(conn, &iter) {
+		if (conn->connector_type == DRM_MODE_CONNECTOR_eDP)
+			continue;
+		if (conn->status == connector_status_connected) {
+			found = true;
+			break;
+		}
+	}
+	drm_connector_list_iter_end(&iter);
+	mutex_unlock(&ddev->mode_config.mutex);
+	return found;
+}
+
+static bool gmux_dgpu_has_crtc_enabled(struct drm_device *ddev)
+{
+	struct drm_crtc *crtc;
+	bool active = false;
+
+	drm_for_each_crtc(crtc, ddev) {
+		if (crtc->enabled) {
+			active = true;
+			break;
+		}
+	}
+	return active;
+}
+
+static void gmux_hotplug_work_fn(struct work_struct *work)
+{
+	struct apple_gmux_data *gmux_data =
+		container_of(work, struct apple_gmux_data, hotplug_work);
+	const struct gmux_dgpu_wait_quirk *q = gmux_get_dgpu_wait_quirk();
+	u8 st = gmux_data->last_hotplug_status;
+	char status_env[32];
+	char *envp[] = {
+		"GMUX_EVENT=HOTPLUG",
+		status_env,
+		NULL,
+	};
+	struct pci_dev *dgpu;
+	struct drm_device *ddev;
+	bool was_suspended;
+	bool ext_now = false;
+	bool changed = false;
+	int ret;
+
+	snprintf(status_env, sizeof(status_env), "GMUX_INT_STATUS=0x%02x", st);
+	if (gmux_data->pnp)
+		kobject_uevent_env(&gmux_data->pnp->dev.kobj, KOBJ_CHANGE, envp);
+
+	if (!hotplug_wake || !q)
+		return;
+
+	/* Ignore spurious HPD pulses emitted during our own power transitions */
+	if (gmux_data->last_power_change_jiffies &&
+	    time_before(jiffies, gmux_data->last_power_change_jiffies + msecs_to_jiffies(800))) {
+		pr_debug("gmux-hotplug: ignoring HPD bounce right after power transition (status=0x%02x)\n", st);
+		return;
+	}
+
+	dgpu = pci_get_domain_bus_and_slot(0, q->bus, PCI_DEVFN(q->slot, q->fn));
+	if (!dgpu)
+		return;
+
+	if (!pm_runtime_enabled(&dgpu->dev)) {
+		pci_dev_put(dgpu);
+		return;
+	}
+
+	was_suspended = pm_runtime_suspended(&dgpu->dev);
+	pr_info("gmux-hotplug: external HPD (status=0x%02x, %s), probing %s via runtime PM\n",
+		st, was_suspended ? "suspended->wake" : "active", pci_name(dgpu));
+
+	ret = pm_runtime_get_sync(&dgpu->dev);
+	if (ret < 0) {
+		pr_warn("gmux-hotplug: pm_runtime_get_sync(%s) failed: %d\n",
+			pci_name(dgpu), ret);
+		pm_runtime_put_noidle(&dgpu->dev);
+		pci_dev_put(dgpu);
+		return;
+	}
+
+	if (dgpu->driver) {
+		ddev = pci_get_drvdata(dgpu);
+		if (ddev && ddev->dev == &dgpu->dev) {
+			if (was_suspended) {
+				/*
+				 * amdgpu_pmops_runtime_resume() already ran
+				 * drm_helper_hpd_irq_event() and emitted HOTPLUG=1.
+				 * If an external display is already detected, skip extra
+				 * sleeps/probes so the compositor gets mode_config.mutex
+				 * immediately (~1.6s faster picture!).
+				 */
+				ext_now = gmux_dgpu_has_ext_connected(ddev);
+				if (!ext_now) {
+					msleep(150);
+					changed = drm_helper_hpd_irq_event(ddev);
+					ext_now = gmux_dgpu_has_ext_connected(ddev);
+					if (!changed && !ext_now) {
+						msleep(350);
+						changed = drm_helper_hpd_irq_event(ddev);
+						ext_now = gmux_dgpu_has_ext_connected(ddev);
+					}
+				}
+			} else {
+				/* Already active (unplug or 2nd display): probe quickly */
+				msleep(50);
+				changed = drm_helper_hpd_irq_event(ddev);
+				ext_now = gmux_dgpu_has_ext_connected(ddev);
+				if (!changed && ext_now) {
+					msleep(200);
+					changed = drm_helper_hpd_irq_event(ddev);
+					ext_now = gmux_dgpu_has_ext_connected(ddev);
+					if (!changed && ext_now) {
+						msleep(450);
+						changed = drm_helper_hpd_irq_event(ddev);
+						ext_now = gmux_dgpu_has_ext_connected(ddev);
+					}
+				}
+				/*
+				 * If amdgpu already flipped connector status before our poll ran
+				 * (changed==0) while compositor CRTC state disagrees (either dead
+				 * CRTC still enabled after unplug, or newly connected monitor
+				 * still unlit after fast replug), emit an immediate hotplug uevent.
+				 */
+				if (!changed &&
+				    ((!ext_now && gmux_dgpu_has_crtc_enabled(ddev)) ||
+				     (ext_now && !gmux_dgpu_has_crtc_enabled(ddev)))) {
+					drm_kms_helper_hotplug_event(ddev);
+					changed = true;
+					pr_info("gmux-hotplug: forced HOTPLUG uevent to sync CRTC (ext=%d)\n",
+						ext_now);
+				}
+			}
+			pr_info("gmux-hotplug: done (status=0x%02x, changed=%d, ext=%d)\n",
+				st, changed, ext_now);
+		}
+	}
+
+	if (was_suspended || ext_now)
+		pm_runtime_mark_last_busy(&dgpu->dev);
+	pm_runtime_put_autosuspend(&dgpu->dev);
+	pci_dev_put(dgpu);
 }
 
 static int gmux_set_power_state(enum vga_switcheroo_client_id id,
@@ -934,6 +1516,12 @@ static void gmux_notify_handler(acpi_handle device, u32 value, void *context)
 
 	if (status & GMUX_INTERRUPT_STATUS_POWER)
 		complete(&gmux_data->powerchange_done);
+
+	if ((status & GMUX_INTERRUPT_STATUS_HOTPLUG) &&
+	    !atomic_read(&gmux_data->in_power_switch)) {
+		gmux_data->last_hotplug_status = status;
+		schedule_work(&gmux_data->hotplug_work);
+	}
 }
 
 /**
@@ -1016,6 +1604,8 @@ static int gmux_suspend(struct device *dev)
 	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
 
 	gmux_disable_interrupts(gmux_data);
+	cancel_work_sync(&gmux_data->hotplug_work);
+	cancel_work_sync(&gmux_data->power_uevent_work);
 	return 0;
 }
 
@@ -1029,6 +1619,7 @@ static int gmux_resume(struct device *dev)
 	gmux_write_switch_state(gmux_data);
 	if (gmux_data->power_state == VGA_SWITCHEROO_OFF)
 		gmux_set_discrete_state(gmux_data, gmux_data->power_state);
+	gmux_on_s3_resume();
 	return 0;
 }
 
@@ -1061,6 +1652,10 @@ static int gmux_probe(struct pnp_dev *pnp, const struct pnp_device_id *id)
 	gmux_data = kzalloc(sizeof(*gmux_data), GFP_KERNEL);
 	if (!gmux_data)
 		return -ENOMEM;
+	gmux_data->pnp = pnp;
+	INIT_WORK(&gmux_data->hotplug_work, gmux_hotplug_work_fn);
+	INIT_WORK(&gmux_data->power_uevent_work, gmux_power_uevent_work_fn);
+	atomic_set(&gmux_data->in_power_switch, 0);
 	pnp_set_drvdata(pnp, gmux_data);
 
 	switch (type) {
@@ -1196,12 +1791,15 @@ get_version:
 
 	/*
 	 * If Thunderbolt is present, the external DP port is not fully
-	 * switchable. Force its AUX channel to the discrete GPU.
+	 * switchable. Force its AUX channel to the discrete GPU and keep
+	 * switch_state_external synced so force_igd/resume never flip it back.
 	 */
 	gmux_data->external_switchable =
 		!bus_for_each_dev(&pci_bus_type, NULL, NULL, is_thunderbolt);
-	if (!gmux_data->external_switchable)
+	if (!gmux_data->external_switchable) {
+		gmux_data->switch_state_external = VGA_SWITCHEROO_DIS;
 		gmux_write8(gmux_data, GMUX_PORT_SWITCH_EXTERNAL, 3);
+	}
 
 	apple_gmux_data = gmux_data;
 	init_completion(&gmux_data->powerchange_done);
@@ -1220,6 +1818,8 @@ get_version:
 		}
 	}
 	gmux_read_switch_state(gmux_data);
+	if (gmux_get_dgpu_wait_quirk())
+		gmux_capture_dgpu_pci_states(gmux_data, gmux_get_dgpu_wait_quirk());
 
 	/*
 	 * Retina MacBook Pros cannot switch the panel's AUX separately
@@ -1235,6 +1835,7 @@ get_version:
 		goto err_register_handler;
 	}
 
+	gmux_runpm_hook_init();
 	gmux_init_debugfs(gmux_data);
 	return 0;
 
@@ -1267,9 +1868,12 @@ static void gmux_remove(struct pnp_dev *pnp)
 {
 	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
 
+	gmux_runpm_hook_fini();
 	gmux_fini_debugfs(gmux_data);
 	vga_switcheroo_unregister_handler();
 	gmux_disable_interrupts(gmux_data);
+	cancel_work_sync(&gmux_data->hotplug_work);
+	cancel_work_sync(&gmux_data->power_uevent_work);
 	if (gmux_data->gpe >= 0) {
 		acpi_disable_gpe(NULL, gmux_data->gpe);
 		acpi_remove_notify_handler(gmux_data->dhandle,

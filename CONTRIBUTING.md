@@ -24,13 +24,18 @@ This project is maintained by a single `MacBookPro11,5` owner in spare time as a
 ## Before Opening a PR
 ```bash
 bash -n tools/*.sh gpu-switcher/*.sh gpu-switcher/bin/dgpu gpu-switcher/helper/mbp-gpu-sleep-hook.sh
-python3 -m py_compile gpu-switcher/helper/mbp-gpu-helper gpu-switcher/bin/mbp-gpu-sync gpu-switcher/bin/gpu-run
+PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile \
+  gpu-switcher/helper/mbp-gpu-helper \
+  gpu-switcher/bin/mbp-gpu-sync \
+  gpu-switcher/bin/gpu-run \
+  gpu-switcher/fan-ctl/mbp-fan-ctl
 bash tools/audit-pii.sh
 ```
 
 Never submit PRs that:
 - weaken or remove the DMI guard for untested hardware,
-- unbind `snd_hda_intel` while the dGPU is in `D3cold` / `0xffffffff`, or
+- unbind `snd_hda_intel` while the dGPU is in `D3cold` / `0xffffffff`,
+- read `current_link_speed` on a suspended (`runtime_status != active`) dGPU, or
 - include personal data (emails, usernames, `/home/<user>`, hostnames, serial numbers, UUIDs, or private IPs).
 
 By submitting a Pull Request, you agree that your contribution is licensed under **`GPL-2.0-only`**.

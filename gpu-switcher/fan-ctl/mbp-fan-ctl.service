@@ -1,0 +1,13 @@
+[Unit]
+Description=GPU + VRM + CPU aware macOS-style fan controller (MacBookPro11,5)
+After=multi-user.target
+Conflicts=mbpfan.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/mbp-fan-ctl
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

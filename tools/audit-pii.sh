@@ -43,7 +43,7 @@ EMAIL_HITS="$(grep -rnIE \
   --exclude-dir=.git \
   --exclude=audit-pii.sh \
   '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$REPO_ROOT" \
-  | grep -vE '(@users\.noreply\.github\.com|@canonical\.com|@meetr\.de|@wunner\.de|orlandoch\.dev@gmail\.com|@vger\.kernel\.org|@mbp115-live-gpu|@example\.com)' || true)"
+  | grep -vE '(@users\.noreply\.github\.com|@canonical\.com|@meetr\.de|@wunner\.de|orlandoch\.dev@gmail\.com|@vger\.kernel\.org|@lists\.freedesktop\.org|@mbp115-live-gpu|@example\.com)' || true)"
 if [[ -n "$EMAIL_HITS" ]]; then
   echo "[WARN] Unexpected email address:"
   echo "$EMAIL_HITS"

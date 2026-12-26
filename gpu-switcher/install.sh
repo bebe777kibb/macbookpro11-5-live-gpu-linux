@@ -3,22 +3,24 @@
 # install.sh - Unified portable installer for the dual-GPU switcher stack.
 #
 # Usage:
-#   sudo bash gpu-switcher/install.sh [--with-sleep-hook] [--root-only]
+#   sudo bash gpu-switcher/install.sh [--with-sleep-hook] [--with-fan-ctl] [--root-only]
 #
 # Installs:
 #   User (~/.local/bin, ~/.config, GNOME extension) for $SUDO_USER (unless --root-only)
 #   Root (/usr/local/sbin/mbp-gpu-helper, /usr/local/bin/dgpu, Polkit rule/policy,
-#         macbook-dgpu-off.service, optional systemd-sleep hook)
+#         macbook-dgpu-off.service, optional systemd-sleep hook, optional mbp-fan-ctl)
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXT_UUID="gpu-switcher@mbp115-live-gpu"
 WITH_SLEEP_HOOK=0
+WITH_FAN_CTL=0
 ROOT_ONLY=0
 
 for arg in "$@"; do
   case "$arg" in
     --with-sleep-hook) WITH_SLEEP_HOOK=1 ;;
+    --with-fan-ctl) WITH_FAN_CTL=1 ;;
     --root-only) ROOT_ONLY=1 ;;
     -h|--help)
       sed -n '2,12p' "$0"
@@ -62,8 +64,10 @@ echo "==> Backing up existing root files to ${BACKUP_DIR}"
 mkdir -p "${BACKUP_DIR}"
 for f in \
   /etc/systemd/system/macbook-dgpu-off.service \
+  /etc/systemd/system/mbp-fan-ctl.service \
   /usr/lib/systemd/system-sleep/mbp-gpu-switcher \
   /usr/local/sbin/mbp-gpu-helper \
+  /usr/local/sbin/mbp-fan-ctl \
   /usr/local/bin/dgpu \
   /usr/share/polkit-1/actions/org.mbp.gpu-switcher.policy \
   /etc/polkit-1/rules.d/50-mbp-gpu-switcher.rules; do
@@ -136,8 +140,23 @@ if [[ "$WITH_SLEEP_HOOK" -eq 1 ]]; then
     /usr/lib/systemd/system-sleep/mbp-gpu-switcher
 fi
 
+if [[ "$WITH_FAN_CTL" -eq 1 ]]; then
+  echo "==> Installing optional GPU+VRM+CPU fan controller (mbp-fan-ctl.service)"
+  if systemctl is-enabled mbpfan.service >/dev/null 2>&1; then
+    touch "${BACKUP_DIR}/mbpfan.was-enabled"
+  fi
+  systemctl disable --now mbpfan.service >/dev/null 2>&1 || true
+  install -o root -g root -m 0755 \
+    "${SRC_DIR}/fan-ctl/mbp-fan-ctl" /usr/local/sbin/mbp-fan-ctl
+  install -o root -g root -m 0644 \
+    "${SRC_DIR}/fan-ctl/mbp-fan-ctl.service" /etc/systemd/system/mbp-fan-ctl.service
+fi
+
 systemctl daemon-reload
 systemctl enable macbook-dgpu-off.service >/dev/null 2>&1 || true
+if [[ "$WITH_FAN_CTL" -eq 1 ]]; then
+  systemctl enable --now mbp-fan-ctl.service >/dev/null 2>&1 || true
+fi
 
 echo "==> Initializing live helper state"
 /usr/local/sbin/mbp-gpu-helper status
