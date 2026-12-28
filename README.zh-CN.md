@@ -4,8 +4,8 @@
 
 **在 Linux（Arch Linux、CachyOS、Omarchy、Fedora、Ubuntu）下为 MacBook Pro（2015 年中 15 英寸 Retina，`A1398`，`MacBookPro11,5`：Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT）实现类似 macOS 的免重启混合双显卡切换（`D3cold 0W ↔ 活跃 D0`）、Thunderbolt 2 / MiniDP / HDMI 外接显示器插拔自动唤醒、完整 S3 深度休眠以及 Apple SMC `BD_PROCHOT` 降频温控修复。**
 
-### `v2.2.0` 更新
-- **完整支持 `amdgpu.dc=1`（`D3cold 0W` + 消除热插拔竞态黑屏，`apple-gmux-mbp115` `2.2.0`）：**
+### `v2.2.1` 更新
+- **完整支持 `amdgpu.dc=1`（`D3cold 0W` + 消除热插拔竞态黑屏，`apple-gmux-mbp115` `2.2.1`）：**
   - **零偏移量 `DRM_SWITCH_POWER_CHANGING` 打开竞态保护：** 在 `RPM_RESUMING`/`RPM_SUSPENDING` 期间清除 `DRM_SWITCH_POWER_CHANGING (2) → DRM_SWITCH_POWER_DYNAMIC_OFF (3)`，避免 `dc=1` 热插拔时 `drm_open_helper()` 返回 `-EINVAL`（修复 `Failed to reopen '/dev/dri/card2': InvalidArgs`），并在 `amdgpu_pmops_runtime_suspend` 失败时恢复 `DRM_SWITCH_POWER_ON (0)`。
   - **`disable_muxed_edp=1` 同时支持 `dc=0` 与 `dc=1`：** 在 `dc=1` 下同样稳定进入 `D3cold`（`0W`）。
 - **修复 MagSafe AC↔DC 闪屏与 S3 唤醒后 `305/305 MHz` 锁频（BTF 自动生成偏移量）：**
@@ -16,7 +16,7 @@
   - 支持 `--quick` / `--hw` / `--visual` / `--overview` / `--all` / `--manual-swipe`，零硬编码、自动诊断 `D3cold` 阻塞进程、输出去敏 `.md` + `.json` 报告。
 - **动画与 Issue `#1` 说明：**
   - `amdgpu.dc=1` 明显改善常规 UI、窗口与滚动流畅度（三屏 `AC=0` 电池实测：`900×600` GSK 卡片 **`57.8–59.3 FPS`**，外接屏全屏动态+阴影 **`52.4–53.3 FPS`**，外接屏平滑滚动 **`45.9–57.1 FPS`**）。
-  - **仍在探索最佳方案（Issue `#1`）：** 在多屏复杂系统动画（如 **GNOME Overview**，尤其开启 Blur my Shell 时）下，电池模式 `Auto (0W)` 仍会降至 **`~20–28 FPS`（Blur 开）/ `~28–41 FPS`（Blur 关）**（受限于 `i915 → AMD` 跨卡拷贝），仍在继续寻找兼顾 `0W` 休眠与跨发行版兼容的最佳方案。
+  - **仍在探索最佳方案（Issue `#1`）：** 在多屏复杂系统动画（如 **GNOME Overview**，尤其开启 Blur my Shell 时）下，电池模式 `Auto (0W)` 仍会降至 **`~20–28 FPS`（Blur 开）/ `~28–38 FPS`（Blur 关）**（受限于 `i915 → AMD` 跨卡拷贝），仍在继续寻找兼顾 `0W` 休眠与跨发行版兼容的最佳方案。
 
 <details>
 <summary>此前 <code>v2.1.1</code> 修复</summary>
@@ -101,7 +101,7 @@ sudo bash tools/probe-gmux-power.sh --report --power-off-after
 # 2. 若 Intel 启动黑屏 (MODE_CLOCK_HIGH)，安装 mbp115-ddi4
 sudo bash tools/install-ddi4-dkms.sh
 
-# 3. 安装 apple-gmux-mbp115 DKMS v2.2.0（会自动替换旧版 v2.1.1/v2.1/v2.0/v1.0；请先保留备用内核）
+# 3. 安装 apple-gmux-mbp115 DKMS v2.2.1（会自动替换旧版 v2.2.0/v2.1.1/v2.1/v2.0/v1.0；请先保留备用内核）
 sudo bash tools/install-gmux-dkms.sh
 
 # 4. 运行统一验证/FPS 测试套件

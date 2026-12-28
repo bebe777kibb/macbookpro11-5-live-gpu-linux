@@ -1602,6 +1602,12 @@ static int gmux_si_dpm_pre_set_power_state_pre(struct kprobe *p,
 		       sizeof(gmux_si_orig_dc));
 		gmux_si_dc_patched = false;
 	}
+#else
+	/*
+	 * Without BTF offsets we cannot patch DC limits, but capturing adev on
+	 * the DMI-matched MacBookPro11,5 still lets S3 AC resync work cleanly.
+	 */
+	WRITE_ONCE(gmux_runpm_adev, adev);
 #endif
 	return 0;
 }

@@ -12,7 +12,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 echo "==> Removing ${PKG} (all versions) from DKMS"
-for ver in 2.2.0 2.1.1 2.1 2.0 1.0; do
+for ver in 2.2.1 2.2.0 2.1.1 2.1 2.0 1.0; do
   if dkms status "${PKG}/${ver}" 2>/dev/null | grep -q "${PKG}"; then
     dkms remove "${PKG}/${ver}" --all || true
   fi

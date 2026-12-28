@@ -197,7 +197,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  			pr_info("gmux-wait: dGPU already up, skipping 0x01 cycle\n");
  			return 0;
  		}
-@@ -785,12 +865,1177 @@
+@@ -785,12 +865,1183 @@
  						       msecs_to_jiffies(200)))
  		pr_warn("Timeout waiting for gmux switch to complete\n");
  
@@ -830,7 +830,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
 +	gmux_clear_changing_switch_state(ddev, RPM_SUSPENDING);
 +	return 0;
 +}
- 
++
 +static int gmux_amdgpu_resume_pre(struct kprobe *p, struct pt_regs *regs)
 +{
 +	struct drm_device *ddev = READ_ONCE(gmux_runpm_ddev);
@@ -939,10 +939,16 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
 +		       sizeof(gmux_si_orig_dc));
 +		gmux_si_dc_patched = false;
 +	}
++#else
++	/*
++	 * Without BTF offsets we cannot patch DC limits, but capturing adev on
++	 * the DMI-matched MacBookPro11,5 still lets S3 AC resync work cleanly.
++	 */
++	WRITE_ONCE(gmux_runpm_adev, adev);
 +#endif
- 	return 0;
- }
- 
++	return 0;
++}
++
 +static struct kprobe gmux_si_pre_kp = {
 +	.symbol_name = "si_dpm_pre_set_power_state",
 +	.pre_handler = gmux_si_dpm_pre_set_power_state_pre,
@@ -1334,7 +1340,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
 +				st, changed, ext_now);
 +		}
 +	}
-+
+ 
 +	atomic_dec(&gmux_data->hotplug_in_progress);
 +#if IS_ENABLED(CONFIG_KPROBES) && defined(CONFIG_X86_64)
 +	if (!ext_now || (si_dpm_s3_ac_resync && READ_ONCE(gmux_need_ac_resync)))
@@ -1363,9 +1369,9 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
 +	apple_gmux_data->last_hotplug_status = GMUX_INTERRUPT_STATUS_HOTPLUG;
 +	atomic_set(&apple_gmux_data->force_probe, 1);
 +	schedule_work(&apple_gmux_data->hotplug_work);
-+	return 0;
-+}
-+
+ 	return 0;
+ }
+ 
 +static const struct kernel_param_ops gmux_probe_displays_ops = {
 +	.set = gmux_probe_displays_set,
 +};
@@ -1376,7 +1382,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  static int gmux_set_power_state(enum vga_switcheroo_client_id id,
  				enum vga_switcheroo_state state)
  {
-@@ -934,6 +2179,12 @@
+@@ -934,6 +2185,12 @@
  
  	if (status & GMUX_INTERRUPT_STATUS_POWER)
  		complete(&gmux_data->powerchange_done);
@@ -1389,7 +1395,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  }
  
  /**
-@@ -1016,6 +2267,8 @@
+@@ -1016,6 +2273,8 @@
  	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
  
  	gmux_disable_interrupts(gmux_data);
@@ -1398,7 +1404,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  	return 0;
  }
  
-@@ -1029,6 +2282,7 @@
+@@ -1029,6 +2288,7 @@
  	gmux_write_switch_state(gmux_data);
  	if (gmux_data->power_state == VGA_SWITCHEROO_OFF)
  		gmux_set_discrete_state(gmux_data, gmux_data->power_state);
@@ -1406,7 +1412,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  	return 0;
  }
  
-@@ -1061,6 +2315,10 @@
+@@ -1061,6 +2321,10 @@
  	gmux_data = kzalloc(sizeof(*gmux_data), GFP_KERNEL);
  	if (!gmux_data)
  		return -ENOMEM;
@@ -1417,7 +1423,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  	pnp_set_drvdata(pnp, gmux_data);
  
  	switch (type) {
-@@ -1196,12 +2454,15 @@
+@@ -1196,12 +2460,15 @@
  
  	/*
  	 * If Thunderbolt is present, the external DP port is not fully
@@ -1435,7 +1441,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  
  	apple_gmux_data = gmux_data;
  	init_completion(&gmux_data->powerchange_done);
-@@ -1220,6 +2481,8 @@
+@@ -1220,6 +2487,8 @@
  		}
  	}
  	gmux_read_switch_state(gmux_data);
@@ -1444,7 +1450,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  
  	/*
  	 * Retina MacBook Pros cannot switch the panel's AUX separately
-@@ -1235,6 +2498,7 @@
+@@ -1235,6 +2504,7 @@
  		goto err_register_handler;
  	}
  
@@ -1452,7 +1458,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  	gmux_init_debugfs(gmux_data);
  	return 0;
  
-@@ -1267,7 +2531,6 @@
+@@ -1267,7 +2537,6 @@
  {
  	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
  
@@ -1460,7 +1466,7 @@ diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux
  	vga_switcheroo_unregister_handler();
  	gmux_disable_interrupts(gmux_data);
  	if (gmux_data->gpe >= 0) {
-@@ -1276,6 +2539,10 @@
+@@ -1276,6 +2545,10 @@
  					   ACPI_DEVICE_NOTIFY,
  					   &gmux_notify_handler);
  	}

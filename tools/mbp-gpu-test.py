@@ -54,7 +54,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-SUITE_VERSION = "2.2.0"
+SUITE_VERSION = "2.2.1"
 
 # =========================================================================
 # Internationalization & Terminal Formatting
@@ -1893,7 +1893,8 @@ class Runner:
         if self.checks:
             lines.extend(["", "#### System & Hardware Checks", "", "| Status | Check | Detail |", "|---|---|---|"])
             for c in self.checks:
-                lines.append(f"| `{c['status']}` | {c['name']} | `{c['detail'].replace('|', '\\|')}` |")
+                detail = c["detail"].replace("|", "\\|")
+                lines.append(f"| `{c['status']}` | {c['name']} | `{detail}` |")
         for vrun in self.visual_runs:
             res = vrun.get("results", [])
             if not res: continue

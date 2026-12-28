@@ -4,8 +4,8 @@
 
 **Conmutación híbrida estilo macOS sin reiniciar (`D3cold 0W ↔ D0 activo`), despertar automático al conectar monitores externos por Thunderbolt 2 / MiniDP / HDMI, suspensión profunda S3 limpia y corrección del estrangulamiento térmico SMC `BD_PROCHOT` en MacBook Pro (Retina, 15-inch, Mid 2015, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) bajo Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu).**
 
-### Novedades en `v2.2.0`
-- **Soporte completo para `amdgpu.dc=1` (`D3cold 0W` + sin pantallas negras por condición de carrera, `apple-gmux-mbp115` `2.2.0`):**
+### Novedades en `v2.2.1`
+- **Soporte completo para `amdgpu.dc=1` (`D3cold 0W` + sin pantallas negras por condición de carrera, `apple-gmux-mbp115` `2.2.1`):**
   - **Guardia `DRM_SWITCH_POWER_CHANGING` (cero offsets de `amdgpu`):** limpia `DRM_SWITCH_POWER_CHANGING (2) → DRM_SWITCH_POWER_DYNAMIC_OFF (3)` durante `RPM_RESUMING`/`RPM_SUSPENDING` para que `drm_open_helper()` espere a `pm_runtime_get_sync()` en lugar de fallar con `-EINVAL` (`Failed to reopen '/dev/dri/card2': InvalidArgs`). Un `kretprobe` en `amdgpu_pmops_runtime_suspend` restaura `DRM_SWITCH_POWER_ON (0)` si falla la suspensión.
   - **`disable_muxed_edp=1` funciona tanto en `dc=0` como en `dc=1`**, desbloqueando `D3cold` (`0W`) con `amdgpu.dc=1`.
 - **Corrección del parpadeo MagSafe AC↔DC y del bloqueo `305/305 MHz` tras S3 (offsets BTF automáticos):**
@@ -15,8 +15,8 @@
 - **Ciclo de descarga endurecido y nueva suite global `tools/mbp-gpu-test.py`:**
   - Un único script portátil (`--quick`, `--hw`, `--visual`, `--overview`, `--all`, `--manual-swipe`) sin rutas ni `cardN` fijos, con benchmark OpenGL multimonitor, diagnóstico de bloqueos `D3cold` e informes `.md` + `.json` anonimizados.
 - **Estado honesto sobre animaciones (Issue `#1`):**
-  - Con `amdgpu.dc=1` en `v2.2.0` la fluidez general, ventanas y desplazamiento mejoran notablemente (triple pantalla en batería `AC=0`: tarjetas GSK `900×600` **`57.8–59.3 FPS`**, movimiento+sombras en externos **`52.4–53.3 FPS`**, scroll suave **`45.9–57.1 FPS`**).
-  - **En investigación (Issue `#1`):** las animaciones complejas del sistema a pantalla completa (como **GNOME Overview**, sobre todo con Blur my Shell) siguen bajando a **`~20–28 FPS` (Blur ON) / `~28–41 FPS` (Blur OFF)** en batería por el coste de copia `i915 → AMD`. Seguimos buscando la mejor solución portátil sin perder `0W` en reposo.
+  - Con `amdgpu.dc=1` en `v2.2.1` la fluidez general, ventanas y desplazamiento mejoran notablemente (triple pantalla en batería `AC=0`: tarjetas GSK `900×600` **`57.8–59.3 FPS`**, movimiento+sombras en externos **`52.4–53.3 FPS`**, scroll suave **`45.9–57.1 FPS`**).
+  - **En investigación (Issue `#1`):** las animaciones complejas del sistema a pantalla completa (como **GNOME Overview**, sobre todo con Blur my Shell) siguen bajando a **`~20–28 FPS` (Blur ON) / `~28–38 FPS` (Blur OFF)** en batería por el coste de copia `i915 → AMD`. Seguimos buscando la mejor solución portátil sin perder `0W` en reposo.
 
 <details>
 <summary>Anteriormente en <code>v2.1.1</code></summary>
@@ -101,7 +101,7 @@ sudo bash tools/probe-gmux-power.sh --report --power-off-after
 # 2. Opcional: corregir pantalla negra en Intel (MODE_CLOCK_HIGH)
 sudo bash tools/install-ddi4-dkms.sh
 
-# 3. Instalar DKMS apple-gmux-mbp115 v2.2.0 (actualiza v2.1.1/v2.1/v2.0/v1.0 automáticamente; mantén kernel de respaldo)
+# 3. Instalar DKMS apple-gmux-mbp115 v2.2.1 (actualiza v2.2.0/v2.1.1/v2.1/v2.0/v1.0 automáticamente; mantén kernel de respaldo)
 sudo bash tools/install-gmux-dkms.sh
 
 # 4. Ejecutar suite global unificada de verificación y FPS

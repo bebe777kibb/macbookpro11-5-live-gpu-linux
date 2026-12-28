@@ -30,7 +30,6 @@ jobs:
             gpu-switcher/bin/mbp-gpu-sync \
             gpu-switcher/bin/gpu-run \
             gpu-switcher/fan-ctl/mbp-fan-ctl \
-            tools/mbp-gpu-test.py \
             tools/mbp-gpu-test.py
 
       - name: Validate JSON, XML policy, and SVG icon

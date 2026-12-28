@@ -4,8 +4,8 @@
 
 **Полноценное гибридное переключение видеокарт как в macOS без перезагрузки (`D3cold 0W ↔ активный D0`), автоматическое пробуждение дискретной видеокарты при подключении монитора по Thunderbolt 2 / MiniDP / HDMI, чистый глубокий сон S3 и исправление троттлинга SMC `BD_PROCHOT` на MacBook Pro (Retina, 15-inch, Mid 2015, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) под Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu).**
 
-### Что нового в `v2.2.0`
-- **Полноценная поддержка `amdgpu.dc=1` (`D3cold 0W` без падений и чёрных экранов, `apple-gmux-mbp115` `2.2.0`):**
+### Что нового в `v2.2.1`
+- **Полноценная поддержка `amdgpu.dc=1` (`D3cold 0W` без падений и чёрных экранов, `apple-gmux-mbp115` `2.2.1`):**
   - **Защита от гонки `DRM_SWITCH_POWER_CHANGING` при hotplug на `dc=1` (без смещений `amdgpu`):** сбрасывает `DRM_SWITCH_POWER_CHANGING (2) → DRM_SWITCH_POWER_DYNAMIC_OFF (3)` во время `RPM_RESUMING`/`RPM_SUSPENDING` в `gmux_set_discrete_state(ON)`, `amdgpu_device_resume` и `amdgpu_device_prepare`, чтобы `drm_open_helper()` дождался `pm_runtime_get_sync()` вместо ошибки `-EINVAL` (`Failed to reopen '/dev/dri/card2': InvalidArgs`). `kretprobe` на `amdgpu_pmops_runtime_suspend` возвращает `DRM_SWITCH_POWER_ON (0)` при ошибке `prepare`/`suspend`.
   - **`disable_muxed_edp=1` теперь работает и на `dc=0`, и на `dc=1`:** глушит пустой `card2-eDP-2` при работе внутреннего экрана на Intel (устаревшая запись `DPMS_OFF` защищена `!is_atomic`), открывая `D3cold` (`0W`) под `amdgpu.dc=1`.
 - **Исправление мерцания при MagSafe AC↔DC и залипания `305/305 МГц` после S3 (BTF-смещения, ноль хардкода):**
@@ -16,8 +16,8 @@
   - Исправлен порядок завершения в `gmux_remove()`, сброс `gmux_px_applied` в `MODULE_STATE_GOING`, аккуратное приведение `(int)` в `gmux_rt_susp_ret`.
   - Добавлен единый переносимый скрипт **`tools/mbp-gpu-test.py`** (`--quick`, `--hw`, `--visual`, `--overview`, `--all`, `--manual-swipe`): проверки системы и железа, мультимониторный OpenGL 3.3/GLES 3.0 бенчмарк, запись реального свайпа Overview (`tracefs`), диагностика блокировок `D3cold` и обезличенные `.md` + `.json` отчёты.
 - **Честный статус по анимациям и Issue `#1`:**
-  - Переход на `amdgpu.dc=1` с `v2.2.0` заметно улучшил обычные анимации интерфейса, окна и скролл (замеры на 3 мониторах `eDP-1 + LG 4K + Mi 2K`, на батарее `AC=0`: `57.8–59.3 FPS` на карточках GSK `900×600`, `52.4–53.3 FPS` полноэкранное движение/тени и `45.9–57.1 FPS` плавный скролл на внешних экранах).
-  - **В активном поиске ([Issue `#1`](https://github.com/bebe777kibb/macbookpro11-5-live-gpu-linux/issues/1)):** на тяжёлых полноэкранных системных анимациях (таких как **GNOME Overview**, особенно с Blur my Shell) в гибридном режиме `Auto (0W)` всё ещё бывает **`~20–28 FPS` (Blur ON) / `~28–41 FPS` (Blur OFF)** на батарее из-за накладных расходов копирования `i915 → AMD`. Поиск лучшего универсального решения, не ломающего `0W` сон и переносимость, продолжается.
+  - Переход на `amdgpu.dc=1` с `v2.2.1` заметно улучшил обычные анимации интерфейса, окна и скролл (замеры на 3 мониторах `eDP-1 + LG 4K + Mi 2K`, на батарее `AC=0`: `57.8–59.3 FPS` на карточках GSK `900×600`, `52.4–53.3 FPS` полноэкранное движение/тени и `45.9–57.1 FPS` плавный скролл на внешних экранах).
+  - **В активном поиске ([Issue `#1`](https://github.com/bebe777kibb/macbookpro11-5-live-gpu-linux/issues/1)):** на тяжёлых полноэкранных системных анимациях (таких как **GNOME Overview**, особенно с Blur my Shell) в гибридном режиме `Auto (0W)` всё ещё бывает **`~20–28 FPS` (Blur ON) / `~28–38 FPS` (Blur OFF)** на батарее из-за накладных расходов копирования `i915 → AMD`. Поиск лучшего универсального решения, не ломающего `0W` сон и переносимость, продолжается.
 
 <details>
 <summary>Ранее в <code>v2.1.1</code> (Защита от гонки счётчика <code>pm_runtime</code>)</summary>
@@ -54,7 +54,7 @@
 
 ---
 
-## Подтверждённые замеры на `MacBookPro11,5` (`v2.2.0`)
+## Подтверждённые замеры на `MacBookPro11,5` (`v2.2.1`)
 
 ### Результаты `v2.2.0` (`7.4.0-6-cachyos`, `amdgpu.dc=1`)
 - **Холодный `gpu-run glxinfo -B` из `D3cold` (`0W`, ноль `pkexec`):** `918 мс` → `R9 M370X (2048MB, radeonsi/ACO)`
@@ -142,12 +142,12 @@
    sudo bash tools/install-ddi4-dkms.sh
    ```
    Добавьте `softdep i915 pre: apple-gmux mbp115_ddi4` в `/etc/modprobe.d/mbp115-gpu.conf`, включите `apple-gmux mbp115_ddi4 i915` в initramfs и пересоберите initramfs.
-3. **Установка `apple-gmux-mbp115` DKMS (`v2.2.0`):**
+3. **Установка `apple-gmux-mbp115` DKMS (`v2.2.1`):**
    Убедитесь, что стоят заголовки ядра и в загрузчике есть запасное ядро:
    ```bash
    sudo bash tools/install-gmux-dkms.sh
    ```
-   *(Обновление с `v2.1.1`, `v2.1`, `v2.0` и `v1.0` выполняется автоматически. Рекомендуется `pahole` для генерации BTF-смещений `si_dpm`; без него модуль собирается штатно с мягким отключением. Теперь поддерживается и `amdgpu.dc=1`, и `amdgpu.dc=0`.)*
+   *(Обновление с `v2.2.0`, `v2.1.1`, `v2.1`, `v2.0` и `v1.0` выполняется автоматически. Рекомендуется `pahole` для генерации BTF-смещений `si_dpm`; без него модуль собирается штатно с мягким отключением. Теперь поддерживается и `amdgpu.dc=1`, и `amdgpu.dc=0`.)*
 4. **Установка переключателя, хука сна и контроллера кулеров + GNOME 50/51:**
    ```bash
    sudo bash gpu-switcher/install.sh --with-sleep-hook --with-fan-ctl

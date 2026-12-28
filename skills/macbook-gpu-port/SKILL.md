@@ -8,7 +8,7 @@ description: >-
   preparing an anonymized GitHub hardware report or minimal PR.
 ---
 
-# MacBook Pro Live Dual-GPU Setup & Porting Skill (`v2.2.0`)
+# MacBook Pro Live Dual-GPU Setup & Porting Skill (`v2.2.1`)
 
 Use this skill whenever a user asks you to install, debug, tune, or port
 `macbookpro11-5-live-gpu-linux` on a dual-GPU Intel MacBook Pro running Linux.
@@ -53,7 +53,7 @@ This script does **not** touch `vgaswitcheroo`, `amdgpu`, `nouveau`, or `snd_hda
 ### A. Verified Model (`MacBookPro11,5`)
 1. Confirm kernel headers match `uname -r`.
 2. If screen stays black on Intel (`MODE_CLOCK_HIGH`), install `tools/install-ddi4-dkms.sh` and set early load order (`softdep i915 pre: apple-gmux mbp115_ddi4`).
-3. Install `tools/install-gmux-dkms.sh` (installs `v2.2.0` and auto-removes legacy `v2.1.1`/`v2.1`/`v2.0`/`v1.0`; or apply `patches/0001`–`0003` when building your own kernel far from Linux 7.4). Note: `skip_dgpu_codecs=1` skips legacy `uvd_v3_1`/`vce_v1_0` on the quirked dGPU (iGPU `i965` handles VA-API; override with `apple_gmux.skip_dgpu_codecs=0`). `amdgpu.dc=1` is supported cleanly with `v2.2.0`.
+3. Install `tools/install-gmux-dkms.sh` (installs `v2.2.1` and auto-removes legacy `v2.2.0`/`v2.1.1`/`v2.1`/`v2.0`/`v1.0`; or apply `patches/0001`–`0003` when building your own kernel far from Linux 7.4). Note: `skip_dgpu_codecs=1` skips legacy `uvd_v3_1`/`vce_v1_0` on the quirked dGPU (iGPU `i965` handles VA-API; override with `apple_gmux.skip_dgpu_codecs=0`). `amdgpu.dc=1` is supported cleanly with `v2.2.1`.
 4. Install the live switcher stack, S3 sleep hook, and GPU+VRM fan controller:
    ```bash
    sudo bash gpu-switcher/install.sh --with-sleep-hook --with-fan-ctl
