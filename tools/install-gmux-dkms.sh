@@ -4,8 +4,8 @@
 set -euo pipefail
 
 PKG="apple-gmux-mbp115"
-VER="2.1.1"
-OLD_VERS=("2.1" "2.0" "1.0")
+VER="2.2.0"
+OLD_VERS=("2.1.1" "2.1" "2.0" "1.0")
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="${REPO_ROOT}/dkms/${PKG}"
 DST_DIR="/usr/src/${PKG}-${VER}"
@@ -27,7 +27,7 @@ echo "    On significantly older/newer kernels, inspect patches/0001-*.patch and
 echo "==> Copying patched apple-gmux source to ${DST_DIR}"
 rm -rf "${DST_DIR}"
 mkdir -p "${DST_DIR}"
-cp -a "${SRC_DIR}/apple-gmux.c" "${SRC_DIR}/Makefile" "${SRC_DIR}/dkms.conf" "${DST_DIR}/"
+cp -a "${SRC_DIR}/apple-gmux.c" "${SRC_DIR}/Makefile" "${SRC_DIR}/dkms.conf" "${SRC_DIR}/gen-si-dpm-offsets.sh" "${DST_DIR}/"
 chown -R root:root "${DST_DIR}"
 
 echo "==> Building & installing via DKMS (${PKG}/${VER}) for kernel ${KVER}"

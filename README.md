@@ -4,11 +4,29 @@
 
 **True macOS-style, zero-reboot hybrid discrete GPU switching (`D3cold 0W ↔ active D0`), automatic Thunderbolt 2 / MiniDP / HDMI external monitor hotplug wake, clean S3 deep sleep/resume, and SMC `BD_PROCHOT` thermal fix on MacBook Pro (Retina, 15-inch, Mid 2015, `A1398`, `MacBookPro11,5`: Intel Iris Pro 5200 + AMD Radeon R9 M370X 2GB / Venus XT) under Linux (Arch Linux, CachyOS, Omarchy, Fedora, Ubuntu).**
 
-### What's New in `v2.1.1`
+### What's New in `v2.2.0`
+- **Full `amdgpu.dc=1` hybrid support (`D3cold 0W` + zero open-race crashes, `apple-gmux-mbp115` `2.2.0`):**
+  - **Eliminates `DRM_SWITCH_POWER_CHANGING` open-race on `dc=1` hotplug (zero `amdgpu` offsets):** Clears `DRM_SWITCH_POWER_CHANGING (2) → DRM_SWITCH_POWER_DYNAMIC_OFF (3)` during `RPM_RESUMING`/`RPM_SUSPENDING` across `gmux_set_discrete_state(ON)`, `amdgpu_device_resume`, and `amdgpu_device_prepare`, so `drm_open_helper()` reaches `pm_runtime_get_sync()` instead of failing with `-EINVAL` (fixes black external monitors / `Failed to reopen '/dev/dri/card2': InvalidArgs`). A `kretprobe` on `amdgpu_pmops_runtime_suspend` restores `DRM_SWITCH_POWER_ON (0)` if `prepare`/`suspend` fails.
+  - **`disable_muxed_edp=1` now works under both `dc=0` and `dc=1`:** Keeps `card2-eDP-2` suppressed when the internal panel is on Intel (legacy `DPMS_OFF` write stays guarded by `!is_atomic`), unlocking `D3cold` (`0W`) under `amdgpu.dc=1`.
+- **Upstream `si_dpm` AC↔DC flicker & post-S3 `305/305 MHz` lockup fixes (BTF-generated offsets):**
+  - New `gen-si-dpm-offsets.sh` extracts exact `amdgpu_device` offsets via `pahole --btf_base` at build time (supports `.ko`/`.zst`/`.xz`/`.gz`; degrades gracefully if `pahole`/BTF is missing). Verified compiling cleanly on both `7.4.0-6-cachyos` (`LLVM=1`) and `6.18.68-1-cachyos-lts` (`gcc`).
+  - `si_dpm_fix_dc_mclk=1` (`0644`): keeps `MCLK=112500` (`vddci=900 mV`, `vddc>=900 mV`) across AC↔DC while `num_display > 0` (`si_dpm_fix_dc_sclk=0` default). Paired with `mbp-gpu-helper` keeping `power_dpm_state=balanced` on `AC=0` when external displays are connected — **eliminates MagSafe plug/unplug flicker** (verified live: `zero flicker`).
+  - `si_dpm_s3_ac_resync=1` (`0644`, guarded against `CONFIG_CFI`/`CONFIG_CFI_CLANG`): calls `amdgpu_pm_acpi_event_handler()` after S3 resume while `RPM_ACTIVE`, preventing post-S3 `305/305 MHz` lockups (post-S3 `AC=1` verified back at `80000/112500`).
+- **Hardened module lifecycle & unified global test suite (`tools/mbp-gpu-test.py`):**
+  - Hardened `gmux_remove()` shutdown order, `gmux_px_applied` reset on `MODULE_STATE_GOING`, and clean `(int)` return check in `gmux_rt_susp_ret`.
+  - Added **`tools/mbp-gpu-test.py`** (`--quick`, `--hw`, `--visual`, `--overview`, `--all`, `--manual-swipe`): one portable, zero-hardcoding Python + OpenGL 3.3/GLES 3.0 verification & FPS pacing suite anyone can run (multi-monitor scenes, real 3-finger Overview swipe recording via `tracefs`, `D3cold` blocker diagnostics, and GitHub-ready `.md` + `.json` reports).
+- **Honest status on animations & Issue `#1`:**
+  - Switching to `amdgpu.dc=1` with `v2.2.0` makes day-to-day UI, windowed apps, and smooth scrolling noticeably smoother (measured on triple-display `eDP-1 + LG 4K + Mi 2K` on battery `AC=0`: `57.8–59.3 FPS` on `900×600` GSK cards, `52.4–53.3 FPS` fullscreen motion+shadows and `45.9–57.1 FPS` smooth scrolling on external monitors).
+  - **Still being researched ([Issue `#1`](https://github.com/bebe777kibb/macbookpro11-5-live-gpu-linux/issues/1)):** Heavy full-screen and complex system animations across multiple monitors (like **GNOME Overview**, especially with Blur my Shell enabled) still drop to **`~20–28 FPS` (Blur ON) / `~28–41 FPS` (Blur OFF)** on battery in `Auto (0W)` hybrid mode due to the cross-GPU `i915 → AMD` scanout copy cost. Research continues for a clean, portable solution that preserves `0W` idle.
+
+<details>
+<summary>Previously in <code>v2.1.1</code> (Race-Free PM Refcount Guard)</summary>
 - **Race-free `amdgpu_display_crtc_set_config()` `pm_runtime` refcount guard (`apple-gmux-mbp115` `2.1.1`):**
   - **Root cause fixed:** In `v2.0.0–v2.1.0`, the self-adapting `kretprobe` compared `usage_count` across the full `~150 ms` `amdgpu_display_crtc_set_config()` call. If another OpenGL/3D process rendering on AMD (e.g. a GPU-accelerated terminal, game, or `gpu-run` app) finished an ioctl and dropped a short-lived `pm_runtime` ref mid-modeset during monitor unplug, `cnt_after < cnt_before` produced a false negative and skipped releasing upstream `amdgpu`'s leaked display ref — pinning AMD in `D0` even after closing all apps or switching to Intel-only mode until reboot.
   - **Fix:** Paired `amdgpu_display_crtc_set_config()` with a lightweight `kretprobe` on `drm_crtc_helper_set_config()` so `post_cnt` is sampled immediately after the helper returns (`~150 ms → ~150 ns` window), added a sticky `gmux_disp_leak_confirmed` latch for the loaded `amdgpu.ko` (`0 ns` race window on all subsequent unplugs, reset on `MODULE_STATE_GOING`, still a no-op on future fixed kernels), and added an early-bail guard if `pm_runtime_get_sync() < 0` exits before the helper runs.
   - **Also verified live on 4K@60Hz (`LG HDR 4K`, `DP-4`):** `0.75–0.88 s` cold `0W` wake to Mutter GBM (`0.65–0.74 s` kernel HPD), `74–75 ms` unplug detection, clean return to `D3cold` (`0W`) in `2.7–2.9 s`.
+
+</details>
 
 <details>
 <summary>Previously in <code>v2.1.0</code> (Sub-1s Wake & Native Intel Prompt)</summary>
@@ -37,9 +55,21 @@
 
 ---
 
-## Measured Live Results (`MacBookPro11,5`, `v2.1.1`)
+## Measured Live Results (`MacBookPro11,5`, `v2.2.0`)
 
-### Speedup Comparison (`v2.0.0` → `v2.1.1`, measured via `journalctl -o short-precise`)
+### `v2.2.0` Verification Highlights (`7.4.0-6-cachyos`, `amdgpu.dc=1`)
+- **Cold `gpu-run glxinfo -B` from `D3cold` (`0W`, zero `pkexec`):** `918 ms` → `R9 M370X (2048MB, radeonsi/ACO)`
+- **Hotplug wake (dual external `LG 4K + Mi 2K`):** `46 ms` PCIe ready, `0` `Failed to reopen` / `InvalidArgs` / `SIGSEGV`
+- **MagSafe `AC↔DC` flicker guard (`si_dpm_fix_dc_mclk=1` + `balanced` on `AC=0`):** `AC=1` `80000/112500` · `AC=0` `30500/112500` (`vddci=900 mV`) · **zero flicker**
+- **S3 `deep` sleep & AC/DC resync:** `19 s` open-lid RTC sleep (bounce guard active), `gmux-runpm: resynced amdgpu AC/DC DPM state after S3`, post-S3 `AC=1` `80000/112500`, closed-lid wake clean
+- **Build check:** `0` warnings / `0` errors on both `7.4.0-6-cachyos` (`LLVM=1` + BTF) and `6.18.68-1-cachyos-lts` (`gcc` + BTF)
+- **Animation pacing (triple-display `eDP-1 + LG 4K + Mi 2K`, `AC=0` battery, `amdgpu.dc=1`):**
+  - `900×600` inner GSK cards: **`57.8–59.3 FPS`** (`p95 = 16.8 ms`, `2–5` drops)
+  - External fullscreen motion+shadows: **`52.4–53.3 FPS`** (`eDP-1`: `40.2 FPS`)
+  - External smooth scroll: **`45.9–57.1 FPS`** (`eDP-1`: `42.4 FPS`)
+  - GNOME Overview (heavy multi-screen system animation, `AC=0`): **`20.0–28.2 FPS` (Blur ON)** / **`27.7–38.0 FPS` (Blur OFF)** *(still under investigation in Issue `#1`)*
+
+### Speedup Comparison (`v2.0.0` → `v2.1.1+`, measured via `journalctl -o short-precise`)
 
 | Scenario | `v2.0.0` | `v2.1.1` | Improvement |
 | --- | --- | --- | --- |
@@ -115,7 +145,7 @@ If you hit any of these in `dmesg`, `journalctl`, or daily use on a dual-GPU Mac
 
 | Project / Patch Series | Target Hardware | Approach | Key Difference vs `macbookpro11-5-live-gpu-linux` `v2.1.1` |
 | --- | --- | --- | --- |
-| **`macbookpro11-5-live-gpu-linux`** (`v2.1.1`) | `MacBookPro11,5` (`Iris Pro 5200` + `R9 M370X`) | Native `AMDGPU_RUNPM_PX` (`D3cold 0W`) + sub-1s HPD auto-wake + `eDP-2`/codec skip + PCIe wake-wait + S3 PCI restore + `mbp115-ddi4` + `mbp-fan-ctl` + native Intel-mode prompt + GNOME 50/51 | **True macOS-style zero-reboot hybrid (`D3cold 0W ↔ active D0`), `0.75–0.92 s` Thunderbolt/MiniDP/HDMI plug-in wake, `0.87 s` zero-`pkexec` `gpu-run`, race-free PM refcount guard, native Intel-mode prompt, `0.07%/h` cold S3, and SMC `BD_PROCHOT` thermal fix** |
+| **`macbookpro11-5-live-gpu-linux`** (`v2.2.0`) | `MacBookPro11,5` (`Iris Pro 5200` + `R9 M370X`) | Native `AMDGPU_RUNPM_PX` (`D3cold 0W`) + `dc=1` open-race guard + BTF `si_dpm` AC/DC & S3 fixes + sub-1s HPD auto-wake + `eDP-2`/codec skip + PCIe wake-wait + S3 PCI restore + `mbp115-ddi4` + `mbp-fan-ctl` + `mbp-gpu-test.py` | **True macOS-style zero-reboot hybrid (`D3cold 0W ↔ active D0`), `dc=1` & `dc=0` supported, zero MagSafe flicker, `0.75–0.92 s` wake, `0.07%/h` cold S3, and SMC `BD_PROCHOT` thermal fix** |
 | [`0xbb/gpu-switch`](https://github.com/0xbb/gpu-switch) | Dual-GPU Intel MacBook Pros | Writes `gpu-power-prefs` EFI NVRAM variable | Next-boot only (requires reboot to switch) |
 | [`mangelajo/macbook-linux-fixes`](https://github.com/mangelajo/macbook-linux-fixes) | `MacBookPro11,5` (Fedora, KDE Plasma 6) | `gpu-switch` EFI var + `dgpu-off.service` + sleep fixes + KDE tray widget | Next-boot switching only; dGPU stays off until reboot |
 | [`bbatchelder/macbookpro11-5-intel-efi`](https://github.com/bbatchelder/macbookpro11-5-intel-efi) | `MacBookPro11,5` | EFI helper switching eDP to Intel & setting 4 lanes (`0x81 → 0x91`) pre-Linux | Boot-time EFI handoff only |
@@ -142,8 +172,9 @@ Reference stack: **Intel Core i7-4870HQ** *(identical board to BTO `i7-4980HQ`)*
 - **`patches/0001-apple-gmux-wait-dgpu-pci-ready.patch`** — Minimal upstream-submittable DMI-guarded PCIe wake-wait + S3 PCI restore fix (`platform-driver-x86@vger.kernel.org`).
 - **`patches/0002-apple-gmux-force-igd.patch`** — Optional `force_igd` + `vga_set_default_device()` patch (credits `t2linux/linux-t2-patches`).
 - **`patches/0003-apple-gmux-runpm-px-hotplug-wake.patch`** — Native `AMDGPU_RUNPM_PX` (`D3cold 0W`), sub-1s HPD auto-wake + `probe_displays`, muxed `eDP-2` spin-wait fix, safe `UVD`/`VCE` skip, `amdgpu.dc=0` refcount/DPMS guards, and `force_igd` external mux fix (`0001 + 0002 + 0003` matches `dkms/apple-gmux-mbp115/apple-gmux.c` byte-for-byte).
-- **`dkms/apple-gmux-mbp115/`** — DKMS v2.1.1 module (`AUTOINSTALL="yes"`, auto-detected `clang LLVM=1`).
+- **`dkms/apple-gmux-mbp115/`** — DKMS v2.2.0 module (`AUTOINSTALL="yes"`, auto-detected `clang LLVM=1`, BTF offset generator `gen-si-dpm-offsets.sh`).
 - **`dkms/mbp115-ddi4/`** — DKMS early `DDI_A_4_LANES` workaround (`0x64000` bit 4) for `MODE_CLOCK_HIGH`.
+- **`tools/mbp-gpu-test.py`** — Unified, portable verification, multi-monitor OpenGL benchmark & Overview (`--manual-swipe`) suite (`--quick`, `--hw`, `--visual`, `--overview`, `--all`) outputting anonymized `.md` + `.json` reports.
 - **`tools/probe-gmux-power.sh`** — Safe universal timing probe (zero driver unbinds) with anonymized `--report` mode.
 - **`gpu-switcher/`** — Portable user + root live switcher stack:
   - `helper/mbp-gpu-helper` (v4, `AMDGPU_RUNPM_PX` + GDM grace + classic fallback, dynamic PCI/DRM/AC/audio discovery)
@@ -171,12 +202,12 @@ sudo bash tools/install-ddi4-dkms.sh
 ```
 Add `softdep i915 pre: apple-gmux mbp115_ddi4` in `/etc/modprobe.d/mbp115-gpu.conf`, include `apple-gmux mbp115_ddi4 i915` in your initramfs, and rebuild initramfs.
 
-### 3. Install `apple-gmux-mbp115` DKMS (`v2.1.1`)
+### 3. Install `apple-gmux-mbp115` DKMS (`v2.2.0`)
 Make sure kernel headers are installed **and** a stock fallback kernel exists in your bootloader menu:
 ```bash
 sudo bash tools/install-gmux-dkms.sh
 ```
-*(Upgrading from `v2.0` or `v1.0` is automatic. On distros where R9 M370X binds to `radeon`, add `radeon.si_support=0 amdgpu.si_support=1` to your kernel cmdline. On kernels far from Linux 7.4, apply `patches/0001`–`0003` against your kernel's `apple-gmux.c`.)*
+*(Upgrading from `v2.1.1`, `v2.1`, `v2.0`, or `v1.0` is automatic. `pahole` is recommended for BTF `si_dpm` offset extraction; if unavailable, the module compiles and degrades gracefully. On distros where R9 M370X binds to `radeon`, add `radeon.si_support=0 amdgpu.si_support=1` to your kernel cmdline. `amdgpu.dc=1` is now supported cleanly in `v2.2.0`, and `amdgpu.dc=0` remains supported.)*
 
 ### 4. Install the Live Switcher Stack, Sleep Hook & Optional Fan Controller
 ```bash
@@ -193,12 +224,13 @@ gnome-extensions enable gpu-switcher@mbp115-live-gpu
 - **Prevent closed-lid heating with Thunderbolt monitors:** disable `PEG1` (Thunderbolt 2 NHI), `PEG0`, `RP03`, `RP04`, `XHC1`, and `ARPT` in `/proc/acpi/wakeup` (keeping `LID0` and `EC`), and allow clamshell mode only when **both** external display and AC power are connected.
 - **High-refresh DisplayPort 1.2 monitors:** Thunderbolt 2 / MiniDP on R9 M370X is DP 1.2 (HBR2, `720.00 MHz` / `17.28 Gbps` ceiling), supporting up to `2560×1440 @ 165 Hz` (`699.5 MHz`) natively; `180 Hz` (`720.2 MHz`) exceeds DP 1.2 hardware limits.
 
-### Verify After Reboot
+### Verify After Reboot (Unified Global Suite)
 ```bash
-cat /sys/bus/pci/devices/0000:01:00.0/power_state /sys/bus/pci/devices/0000:01:00.0/power/runtime_status
-# Expected when idle in Auto: D3cold / suspended (0W)
-gpu-run glxinfo -B | grep -E 'Device:|Video memory:|OpenGL version'
-dmesg | grep -E 'gmux-(wait|runpm|hotplug)' | tail -n 15
+# Fast non-interactive check (works with or without sudo):
+python3 tools/mbp-gpu-test.py --quick
+
+# Full interactive hardware + multi-monitor OpenGL + Overview suite (saves .md + .json):
+sudo python3 tools/mbp-gpu-test.py --all
 ```
 
 ### Rollback Anytime

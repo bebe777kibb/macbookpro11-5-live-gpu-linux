@@ -18,6 +18,7 @@ jobs:
       - name: Shell syntax & ShellCheck
         run: |
           bash -n tools/*.sh gpu-switcher/*.sh gpu-switcher/bin/dgpu gpu-switcher/helper/mbp-gpu-sleep-hook.sh
+          sh -n dkms/apple-gmux-mbp115/gen-si-dpm-offsets.sh
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -S warning tools/*.sh gpu-switcher/*.sh gpu-switcher/bin/dgpu gpu-switcher/helper/mbp-gpu-sleep-hook.sh
           fi
@@ -28,7 +29,9 @@ jobs:
             gpu-switcher/helper/mbp-gpu-helper \
             gpu-switcher/bin/mbp-gpu-sync \
             gpu-switcher/bin/gpu-run \
-            gpu-switcher/fan-ctl/mbp-fan-ctl
+            gpu-switcher/fan-ctl/mbp-fan-ctl \
+            tools/mbp-gpu-test.py \
+            tools/mbp-gpu-test.py
 
       - name: Validate JSON, XML policy, and SVG icon
         run: |

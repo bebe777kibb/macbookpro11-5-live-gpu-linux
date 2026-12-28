@@ -1,6 +1,6 @@
 # AGENTS.md — Instructions for AI Coding Agents
 
-If you are an AI agent helping a user diagnose, install, fix, or port **macbookpro11-5-live-gpu-linux** (`v2.1.1`) on their MacBook Pro, read [`skills/macbook-gpu-port/SKILL.md`](skills/macbook-gpu-port/SKILL.md) first and follow it strictly.
+If you are an AI agent helping a user diagnose, install, fix, or port **macbookpro11-5-live-gpu-linux** (`v2.2.0`) on their MacBook Pro, read [`skills/macbook-gpu-port/SKILL.md`](skills/macbook-gpu-port/SKILL.md) first and follow it strictly.
 
 ## Quick Rules
 - **Safety first (D-sleep trap):** Never unbind `snd_hda_intel` (`0000:01:00.1` or equivalent) while the dGPU is in `D3cold` / `0xffffffff` — it hangs shutdown/reboot in uninterruptible `D`-sleep.
@@ -14,10 +14,12 @@ If you are an AI agent helping a user diagnose, install, fix, or port **macbookp
 ## Validation Commands
 ```bash
 bash -n tools/*.sh gpu-switcher/*.sh gpu-switcher/bin/dgpu gpu-switcher/helper/mbp-gpu-sleep-hook.sh
+sh -n dkms/apple-gmux-mbp115/gen-si-dpm-offsets.sh
 PYTHONPYCACHEPREFIX=/tmp/pycache python3 -m py_compile \
   gpu-switcher/helper/mbp-gpu-helper \
   gpu-switcher/bin/mbp-gpu-sync \
   gpu-switcher/bin/gpu-run \
-  gpu-switcher/fan-ctl/mbp-fan-ctl
+  gpu-switcher/fan-ctl/mbp-fan-ctl \
+  tools/mbp-gpu-test.py
 bash tools/audit-pii.sh
 ```

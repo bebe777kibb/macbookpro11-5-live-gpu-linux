@@ -361,7 +361,10 @@ def apply_dpm(mode: str | None = None, policy: str | None = None) -> tuple[str, 
     ac = get_ac_online()
 
     if not ac:
-        target_state = "battery"
+        # Never force si_dpm 'battery' power state (300/300 MHz, vddci=850 mV)
+        # while driving external displays: dropping from balanced (MCLK 1125 MHz
+        # / 900 mV) mid-scanout causes crtc-1 flicker on MacBookPro11,5.
+        target_state = "balanced" if get_external_displays() else "battery"
         target_level = "auto"
     elif mode == "discrete" and policy == "high_on_ac":
         target_state = "performance"
